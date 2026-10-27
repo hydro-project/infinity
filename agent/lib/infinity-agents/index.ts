@@ -86,7 +86,9 @@ export class InfinityAgent extends Construct {
   constructor(scope: Construct, id: string, props: InfinityAgentsProps = {}) {
     super(scope, id);
 
-    // DynamoDB table for metadata and processed IDs (no longer stores conversation history)
+    // DynamoDB table for per-thread state: session metadata, active subscriptions, and
+    // pending user choices. Conversation history (including the dedup ids used to drop
+    // redelivered inputs) lives in Aurora DSQL.
     this.historyTable = new dynamodb.Table(this, 'StateTable', {
       tableName: 'InfinityAgentsState',
       partitionKey: {
