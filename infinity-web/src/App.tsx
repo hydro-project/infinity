@@ -123,33 +123,16 @@ export function App() {
   const sidebarDragging = useRef(false);
   // Track whether we've received Connected for the current session
   const [sessionConnected, setSessionConnected] = useState(false);
-  const connectRetryRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const clearConnectRetry = useCallback(() => {
-    if (connectRetryRef.current) {
-      clearInterval(connectRetryRef.current);
-      connectRetryRef.current = null;
-    }
-  }, []);
-
-  /** Send a Connect message and start a retry timer. */
+  /** Send a Connect message for the given session/thread. */
   const sendConnect = useCallback(
     (sessionId: string, threadId: string | null) => {
-      clearConnectRetry();
       setSessionConnected(false);
       sendRef.current({
         Connect: { root_thread_id: sessionId, thread_id: threadId },
       });
-      connectRetryRef.current = setInterval(() => {
-        sendRef.current({
-          Connect: { root_thread_id: sessionId, thread_id: threadId },
-        });
-      }, 5000);
     },
-    [clearConnectRetry],
+    [],
   );
-
-  useEffect(() => clearConnectRetry, [clearConnectRetry]);
 
   /** Check if a message's thread_id matches the thread we're currently viewing. */
   const isForCurrentView = useCallback(
@@ -255,7 +238,6 @@ export function App() {
             setProviderName(p.provider_id);
             setContextWindow(p.context_window);
             setTotalTokens(p.total_tokens_used);
-            clearConnectRetry();
             setSessionConnected(true);
             // Flush pending inputs
             for (const text of pendingInputRef.current) {
@@ -619,7 +601,6 @@ export function App() {
       finishAssistant,
       isForCurrentView,
       sendConnect,
-      clearConnectRetry,
     ],
   );
 
@@ -698,9 +679,8 @@ export function App() {
     setActiveTab(null);
     setChatAsTab(false);
     streamingRef.current = false;
-    clearConnectRetry();
     setSessionConnected(false);
-  }, [send, clearConnectRetry]);
+  }, [send]);
 
   const handleNewSession = useCallback(() => {
     if (sessionRef.current) {
@@ -717,10 +697,9 @@ export function App() {
     setActiveTab(null);
     setChatAsTab(false);
     streamingRef.current = false;
-    clearConnectRetry();
     setSessionConnected(false);
     setNewSessionPickerOpen(true);
-  }, [send, clearConnectRetry]);
+  }, [send]);
 
   const handleNewSessionConfirm = useCallback(
     (destination: string | null, cwd: string) => {
