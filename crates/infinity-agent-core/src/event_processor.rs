@@ -199,6 +199,15 @@ pub struct HistoryManager<C: ConversationStore, S: StateStore> {
     /// subtracted when computing absolute store indices. Reset to 0 after
     /// compaction replaces ancestors with a summary.
     ancestor_prefix_len: Cell<usize>,
+    /// The compaction heading the in-memory view. Reasoning is recorded with
+    /// it and only replayed while it is unchanged.
+    context_watermark: RefCell<crate::message::ContextWatermark>,
+    /// The view's frozen top-level system prompt: the heading compaction's,
+    /// else the first [`InfinityMessage::SystemPrompt`] record. `None` only
+    /// until [`Self::ensure_system_prompt`] runs — the configured prompt is
+    /// only known once the thread's config (which tool servers contribute
+    /// to) is resolved. Compaction does not change it.
+    system_prompt: RefCell<Option<String>>,
 }
 
 impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
@@ -219,8 +228,14 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
             .cloned()
             .unwrap_or_else(|| thread_id.clone());
 
-        let (history, compacted_up_to, ancestor_prefix_len) = conversation_store
-            .load_history_with_ancestors(&thread_id)
+        let crate::traits::HistoryView {
+            history,
+            compacted_up_to,
+            ancestor_prefix_len,
+            watermark,
+            system_prompt,
+        } = conversation_store
+            .load_history_view(&thread_id)
             .await
             .map_err(|e| Box::new(e) as BoxError)?;
 
@@ -235,7 +250,6 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
             thread_id,
             root_thread_id,
             ancestor_chain,
-            history: RefCell::new(history),
             processed_message_ids: RefCell::new(HashSet::new()),
             metadata: RefCell::new(metadata),
             pending_items: RefCell::new(Vec::new()),
@@ -244,6 +258,9 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
             interrupted_tool_calls: RefCell::new(Vec::new()),
             compacted_up_to: RefCell::new(compacted_up_to),
             ancestor_prefix_len: Cell::new(ancestor_prefix_len),
+            system_prompt: RefCell::new(system_prompt),
+            history: RefCell::new(history),
+            context_watermark: RefCell::new(watermark),
         })
     }
 
@@ -425,7 +442,15 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
     /// until the turn reaches a flush point ([`Self::flush_turn`]) or is
     /// discarded on failure ([`Self::discard_turn`]). This keeps partial,
     /// possibly-abandoned turns out of committed history.
-    pub fn handle_completion(&self, completion: &StreamChunk, display_as: Option<String>) {
+    ///
+    /// Reasoning is recorded with `watermark`, the one the producing request
+    /// was built under (see [`Self::model_history`]).
+    pub fn handle_completion(
+        &self,
+        completion: &StreamChunk,
+        display_as: Option<String>,
+        watermark: &crate::message::ContextWatermark,
+    ) {
         // Coalesce consecutive streamed text chunks into a single buffer entry
         // so that a multi-chunk assistant response is persisted as one message
         // rather than one row per chunk (which blows up disk usage).
@@ -435,11 +460,10 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
             return;
         }
         let infinity_message = match completion {
-            StreamChunk::Text(text) => InfinityMessage::Assistant {
-                content: AssistantContent::text(text.clone()),
-            },
+            StreamChunk::Text(text) => InfinityMessage::assistant_text(text.clone()),
             StreamChunk::Reasoning(r) => InfinityMessage::Assistant {
                 content: AssistantContent::Reasoning(r.clone()),
+                context_watermark: Some(watermark.clone()),
             },
             StreamChunk::ToolCall(call) => InfinityMessage::ToolCall {
                 call: call.clone(),
@@ -483,7 +507,7 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
             // entry between two reasoning blocks must not strand the earlier
             // one), stopping at the first non-empty text or any other content.
             while let Some(PendingItem {
-                message: InfinityMessage::Assistant { content },
+                message: InfinityMessage::Assistant { content, .. },
                 ..
             }) = buffer.last()
             {
@@ -683,6 +707,7 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
         };
         let InfinityMessage::Assistant {
             content: AssistantContent::Text(existing),
+            ..
         } = &mut last.message
         else {
             return false;
@@ -755,6 +780,80 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
             .collect()
     }
 
+    /// Make sure the view has a frozen top-level system prompt, recording
+    /// `configured` if it has none. Must run before a step folds its inputs
+    /// into history ([`Thread::step_no_defer`](crate::system::Thread::step_no_defer)
+    /// does), so that the record is a plain known-safe append: persisted no
+    /// later than any output generated under it.
+    ///
+    /// A view without a prompt is either a new root thread (empty history;
+    /// children inherit the record through their view, fresh-context
+    /// children are seeded with one at spawn) or a view headed by a
+    /// compaction recorded without a prompt snapshot. The latter is not
+    /// recorded into — its tail may end on a tool call awaiting its result,
+    /// which must stay `history.last()` — and just runs under `configured`.
+    pub fn ensure_system_prompt(&self, configured: String) {
+        if self.system_prompt.borrow().is_some() {
+            return;
+        }
+        if self.history.borrow().is_empty() {
+            self.append_known_safe(
+                InfinityMessage::SystemPrompt {
+                    text: configured.clone(),
+                },
+                None,
+            );
+        } else {
+            tracing::warn!(
+                "thread {} has no recorded system prompt (compaction without a prompt \
+                 snapshot); using the configured prompt without recording it",
+                self.thread_id
+            );
+        }
+        *self.system_prompt.borrow_mut() = Some(configured);
+    }
+
+    /// The view's frozen top-level system prompt.
+    pub fn system_prompt(&self) -> String {
+        self.system_prompt
+            .borrow()
+            .clone()
+            .expect("bug: ensure_system_prompt must run before the system prompt is used")
+    }
+
+    /// The [`crate::message::ContextWatermark`] of the current view.
+    pub fn context_watermark(&self) -> crate::message::ContextWatermark {
+        self.context_watermark.borrow().clone()
+    }
+
+    /// Build the chat history actually sent to the model: the thread info
+    /// message, then the rendered history without reasoning generated under a
+    /// different watermark (see [`crate::message::retain_bound_reasoning`]).
+    /// Also returns that watermark: reasoning the request produces must be
+    /// recorded with it (see [`Self::handle_completion`]), even if the view
+    /// were to change while the response streams.
+    pub fn model_history(
+        &self,
+        supports_image_input: bool,
+    ) -> (Vec<Message>, crate::message::ContextWatermark) {
+        let watermark = self.context_watermark.borrow();
+        let history = self.history.borrow();
+        let rendered = crate::message::render_history(crate::message::retain_bound_reasoning(
+            history.iter(),
+            &watermark,
+        ));
+        let messages = std::iter::once(crate::message::thread_info_message(&self.root_thread_id))
+            .chain(rendered)
+            .map(|mut msg| {
+                if !supports_image_input {
+                    strip_image_tool_results(&mut msg);
+                }
+                msg
+            })
+            .collect();
+        (messages, watermark.clone())
+    }
+
     /// Returns the full thread stack: `[root, ..ancestors, current_thread]`.
     /// For the root thread this is just the root thread ID.
     pub fn get_thread_stack(&self) -> Vec<ThreadId> {
@@ -767,45 +866,78 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
         &self.conversation_store
     }
 
-    /// Apply the latest compaction summary: reload from store, truncate
-    /// in-memory history up to the compaction point, and prepend the summary.
-    pub async fn apply_compaction(&self) -> Result<bool, BoxError> {
-        if let Ok(Some((summary, up_to_order))) = self
-            .conversation_store
-            .load_latest_compaction_summary_up_to(&self.thread_id, None)
-            .await
+    /// Compact this thread: record `summary` as covering its first
+    /// `up_to_order` rows, together with the system prompt the thread runs
+    /// under (so a view loaded from that cutoff needs no earlier rows to know
+    /// its prompt), then apply it to the in-memory view. This thread is the
+    /// only writer of its compactions, and the summary and prompt are one
+    /// write, so there is no state where a compaction is in effect without
+    /// its prompt.
+    pub async fn compact(&self, summary: &str, up_to_order: i64) -> Result<bool, BoxError> {
+        // A cutoff at or before the compaction already applied is stale (a
+        // compaction thread outlived by a newer one) or a redelivery;
+        // applying it would put its older summary in front of the newer one.
+        // Rejected before writing, so recorded compactions only advance.
+        if let Some(applied) = *self.compacted_up_to.borrow()
+            && up_to_order <= applied
         {
-            // Compute the relative split position in the in-memory history.
-            // If a previous compaction already replaced indices 0..prev with a
-            // single summary message, the in-memory index 0 corresponds to
-            // absolute index (prev - 1) in the store (the -1 accounts for the
-            // summary message itself occupying slot 0).
-            let offset = self
-                .compacted_up_to
-                .borrow()
-                .map_or(0, |prev| prev as usize - 1);
-            // Add ancestor_prefix_len because those messages occupy the beginning
-            // of the in-memory history but are not counted by up_to_order (which
-            // is relative to this thread's own store).
-            let up_to =
-                (up_to_order as usize).saturating_sub(offset) + self.ancestor_prefix_len.get();
-            let mut history = self.history.borrow_mut();
-            if up_to <= history.len() {
-                let remaining = history.split_off(up_to);
-                *history = vec![InfinityMessage::Assistant {
-                    content: AssistantContent::text(format!(
-                        "[Compacted conversation summary]\n{}",
-                        summary
-                    )),
-                }];
-                history.extend(remaining);
-                *self.compacted_up_to.borrow_mut() = Some(up_to_order);
-                // After compaction, ancestors are consumed into the summary.
-                self.ancestor_prefix_len.set(0);
-                return Ok(true);
-            }
+            tracing::info!(
+                "thread {}: ignoring compaction up to {up_to_order}, already compacted up to {applied}",
+                self.thread_id
+            );
+            return Ok(false);
         }
-        Ok(false)
+
+        // Where the cutoff falls in the in-memory history. If a previous
+        // compaction already replaced indices 0..prev with a single summary
+        // message, in-memory index 0 corresponds to absolute index (prev - 1)
+        // in the store (the -1 accounts for the summary message itself
+        // occupying slot 0). Ancestor messages occupy the beginning of the
+        // in-memory history but are not counted by `up_to_order` (which is
+        // relative to this thread's own store).
+        let offset = self
+            .compacted_up_to
+            .borrow()
+            .map_or(0, |prev| prev as usize - 1);
+        let up_to = (up_to_order as usize - offset) + self.ancestor_prefix_len.get();
+        // The cutoff is the compaction thread's spawn point, which never
+        // extends past persisted rows (see `safe_spawn_point`), and those
+        // only grow.
+        assert!(
+            up_to <= self.history.borrow().len(),
+            "bug: compaction cutoff {up_to_order} is past the end of thread {}'s history",
+            self.thread_id
+        );
+
+        // The prompt snapshot is only for loading a view from this cutoff:
+        // compaction does not change the prompt this thread runs under.
+        let system_prompt = self.system_prompt.borrow().clone();
+        self.conversation_store
+            .save_compaction_summary(
+                &self.thread_id,
+                summary,
+                up_to_order,
+                system_prompt.as_deref(),
+            )
+            .await
+            .map_err(|e| Box::new(e) as BoxError)?;
+
+        // Apply it to the in-memory view exactly as loading the view from
+        // the store would.
+        let mut history = self.history.borrow_mut();
+        let remaining = history.split_off(up_to);
+        *history = vec![InfinityMessage::assistant_text(format!(
+            "[Compacted conversation summary]\n{summary}"
+        ))];
+        history.extend(remaining);
+        *self.compacted_up_to.borrow_mut() = Some(up_to_order);
+        *self.context_watermark.borrow_mut() = crate::message::ContextWatermark::Compacted {
+            thread_id: self.thread_id.clone(),
+            up_to: up_to_order,
+        };
+        // After compaction, ancestors are consumed into the summary.
+        self.ancestor_prefix_len.set(0);
+        Ok(true)
     }
 
     /// Drain and return tool call IDs that were interrupted by new user messages.
@@ -944,7 +1076,7 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
 // ═══════════════════════════════════════════════════════════════════════
 
 pub async fn prepare_input<C, S, M>(
-    input_msg: InputMessage,
+    mut input_msg: InputMessage,
     message_id: String,
     current_history: &HistoryManager<C, S>,
     conversation_store: &C,
@@ -968,15 +1100,81 @@ where
         return Ok(PrepareResult::Handled);
     }
 
-    // Handle compaction complete: apply compaction to in-memory history, no LLM needed
-    if input_msg
-        .synthetic
-        .as_ref()
-        .is_some_and(SyntheticKind::is_compaction_complete)
+    // A child's close report carries its raw final report; interpret it.
+    if let Some(SyntheticKind::Tagged(TaggedSyntheticKind::ThreadReport {
+        tool_call_id,
+        child_thread_id,
+        closed: true,
+    })) = &input_msg.synthetic
     {
-        tracing::info!("Applying compaction to thread {}", input_msg.group_id);
-        current_history.apply_compaction().await?;
-        return Ok(PrepareResult::CompactionApplied);
+        let report = match &input_msg.content {
+            InputMessageContent::User(UserContent::ToolResult(result)) => result
+                .content
+                .iter()
+                .filter_map(|c| match c {
+                    ToolResultContent::Text(t) => Some(t.text.as_str()),
+                    ToolResultContent::Image(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        let store_err = |e| Box::new(e) as BoxError;
+
+        // A compaction thread's report is the summary of this thread's
+        // history up to the point it was spawned at.
+        if conversation_store
+            .is_compaction_thread(child_thread_id)
+            .await
+            .map_err(store_err)?
+        {
+            let Some(up_to_order) = conversation_store
+                .get_thread_spawn_order(child_thread_id)
+                .await
+                .map_err(store_err)?
+            else {
+                return Err(
+                    format!("bug: compaction thread {child_thread_id} has no spawn order").into(),
+                );
+            };
+            if report.trim().is_empty() {
+                tracing::warn!(
+                    "Compaction thread {child_thread_id} closed without a summary; not compacting"
+                );
+                return Ok(PrepareResult::Handled);
+            }
+            tracing::info!(
+                "Compacting thread {} up to order {up_to_order}",
+                input_msg.group_id
+            );
+            current_history.compact(&report, up_to_order).await?;
+            return Ok(PrepareResult::CompactionApplied);
+        }
+
+        // Otherwise word it for this thread's history.
+        let text = if conversation_store
+            .is_subscription_event_thread(child_thread_id)
+            .await
+            .map_err(store_err)?
+        {
+            if report.is_empty() {
+                return Ok(PrepareResult::Handled);
+            }
+            format!(
+                "An event from your subscription {tool_call_id} was processed by a child thread {child_thread_id}. The subscription remains active. Report from the child:\n{report}"
+            )
+        } else if report.is_empty() {
+            format!("Child thread with ID {child_thread_id} has shut down")
+        } else {
+            format!(
+                "Child thread with ID {child_thread_id} has shut down. Report from child thread: {report}"
+            )
+        };
+        if let InputMessageContent::User(UserContent::ToolResult(result)) = &mut input_msg.content {
+            result.content = vec![ToolResultContent::Text(
+                infinity_provider_protocol::message::Text { text },
+            )];
+        }
     }
 
     // Handle compaction trigger: spawn a compaction child thread
@@ -988,7 +1186,7 @@ where
         let spawn_call_id = ToolCallId::from(uuid::Uuid::new_v4().to_string());
 
         // Compute a safe compaction point: exclude trailing unanswered tool calls
-        // from the compaction range so they aren't lost when apply_compaction runs.
+        // from the compaction range so they aren't lost when the compaction is applied.
         let safe_point = current_history.safe_spawn_point();
 
         let sub_thread_id = conversation_store
@@ -1268,8 +1466,16 @@ where
                     content: vec![ToolResultContent::Text(
                         infinity_provider_protocol::message::Text {
                             text: format!(
-                                "You are now INSIDE the thread for processing the single event above. Your thread ID is {}, the parent which is still subscribing is {}. Process the single subscription event above, report to the parent if appropriate, then close the thread after processing this event. Your outputs are NOT VISIBLE to the user, if you want to show them something, send a report to your parent.",
-                                sub_thread_id, input_msg.group_id
+                                "You are now INSIDE the thread for processing the single event above. Your thread ID is {} and your thread stack is [{}], the parent which is still subscribing is {}. Process the single subscription event above, report to the parent if appropriate, then close the thread after processing this event. Your outputs are NOT VISIBLE to the user, if you want to show them something, send a report to your parent.",
+                                sub_thread_id,
+                                current_history
+                                    .get_thread_stack()
+                                    .iter()
+                                    .chain(std::iter::once(&sub_thread_id))
+                                    .map(|t| format!("\"{t}\""))
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                input_msg.group_id
                             ),
                         },
                     )],
@@ -1530,6 +1736,19 @@ fn strip_image_tool_results(msg: &mut Message) {
     }
 }
 
+/// The system prompt configured for a thread whose config contributes
+/// `extra_system_prompt`. This is what a thread tree's prompt is frozen to
+/// when first recorded (see [`HistoryManager::ensure_system_prompt`]); it
+/// must not vary between threads of one tree, so it carries no thread IDs
+/// (see [`crate::message::thread_info_message`]).
+pub fn configured_system_prompt(extra_system_prompt: Option<&str>) -> String {
+    let base = include_str!("default_prompt.md");
+    match extra_system_prompt {
+        Some(extra) => format!("{base}\n\n{extra}"),
+        None => base.to_owned(),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "completion orchestration requires many parameters"
@@ -1546,7 +1765,6 @@ pub fn run_completion<'a: 'b, 'b, P, C, S, M>(
     tools: &'a [ToolDefinition],
     tool_registry: &'a HashMap<String, &'a dyn Tool<M>>,
     tool_context: &'a ToolContext<M>,
-    extra_system_prompt: Option<&'a str>,
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> impl futures_util::Stream<Item = Result<CompletionEvent, BoxError>> + 'b
 where
@@ -1560,14 +1778,6 @@ where
         let mut is_thinking = false;
         let mut retry_count = 0;
 
-        let preamble = {
-            let base = include_str!("default_prompt.md");
-            let thread_info = format!("\n\nYour current thread ID is `{}`. The root thread ID is `{}`.", history.thread_id, history.root_thread_id);
-            match extra_system_prompt {
-                Some(extra) => format!("{}{}\n\n{}", base, thread_info, extra),
-                None => format!("{}{}", base, thread_info),
-            }
-        };
 
         'outer: loop {
             // The turn buffer should be flushed or discarded at the end of each turn.
@@ -1576,10 +1786,15 @@ where
                 "bug: entered completion loop with un-flushed turn buffer"
             );
 
+            // Frozen for the thread tree (see `ensure_system_prompt`): child
+            // threads and later requests replay context, including reasoning
+            // signatures, bound to it.
+            let preamble = history.system_prompt();
+            let (chat_history, request_watermark) = history.model_history(supports_image_input);
             let stream_result = provider
                 .invoke_model(model_id, CompletionRequest {
                     preamble: Some(preamble.clone()),
-                    chat_history: history.get_history(supports_image_input),
+                    chat_history,
                     tools: tools.to_vec(),
                     max_tokens: None,
                     additional_params: None,
@@ -1835,7 +2050,7 @@ where
                     } else {
                         None
                     };
-                    history.handle_completion(&chunk, tool_display_as.clone());
+                    history.handle_completion(&chunk, tool_display_as.clone(), &request_watermark);
                     match chunk {
                         StreamChunk::Text(text) => {
                             if is_thinking {
@@ -2068,7 +2283,8 @@ where
 mod tests {
     use super::*;
     use crate::message::{
-        InputMessage, InputMessageContent, OAuthRequired, SyntheticKind, TaggedSyntheticKind,
+        ContextWatermark, InputMessage, InputMessageContent, OAuthRequired, SyntheticKind,
+        TaggedSyntheticKind,
     };
     use crate::stores::{InMemoryConversationStore, InMemoryStateStore};
     use crate::traits::{ConversationStore, InputSender};
@@ -2113,6 +2329,9 @@ mod tests {
             .into_iter()
             .map(InfinityMessage::from_message)
             .collect();
+        // As if a step had ensured it (without a record, to keep the store
+        // and history exactly as the test set them up).
+        *hm.system_prompt.borrow_mut() = Some("test system prompt".to_owned());
         hm
     }
 
@@ -2192,9 +2411,9 @@ mod tests {
 
         let text_chunk = |s: &str| StreamChunk::Text(s.to_owned());
 
-        hm.handle_completion(&text_chunk("Hello"), None);
-        hm.handle_completion(&text_chunk(", "), None);
-        hm.handle_completion(&text_chunk("world"), None);
+        hm.handle_completion(&text_chunk("Hello"), None, &ContextWatermark::Uncompacted);
+        hm.handle_completion(&text_chunk(", "), None, &ContextWatermark::Uncompacted);
+        hm.handle_completion(&text_chunk("world"), None, &ContextWatermark::Uncompacted);
 
         // While streaming, the chunks accumulate in the buffer (not yet
         // committed) and coalesce into a single entry.
@@ -2223,10 +2442,10 @@ mod tests {
             },
         });
 
-        hm.handle_completion(&text_chunk("before"), None);
+        hm.handle_completion(&text_chunk("before"), None, &ContextWatermark::Uncompacted);
         // A non-text item in between breaks the run of text chunks.
-        hm.handle_completion(&tool_call, None);
-        hm.handle_completion(&text_chunk("after"), None);
+        hm.handle_completion(&tool_call, None, &ContextWatermark::Uncompacted);
+        hm.handle_completion(&text_chunk("after"), None, &ContextWatermark::Uncompacted);
 
         // The tool call between the two text chunks should prevent them from
         // being coalesced, leaving three distinct buffered items which commit
@@ -2254,8 +2473,8 @@ mod tests {
             ),
         );
         let text = StreamChunk::Text("partial answer".to_owned());
-        hm.handle_completion(&reasoning, None);
-        hm.handle_completion(&text, None);
+        hm.handle_completion(&reasoning, None, &ContextWatermark::Uncompacted);
+        hm.handle_completion(&text, None, &ContextWatermark::Uncompacted);
 
         // Mid-turn: committed history still ends on the user message; the
         // streamed content lives only in the buffer, so nothing is persisted or
@@ -2274,6 +2493,185 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn system_prompt_is_frozen_once_recorded() {
+        let store = InMemoryConversationStore::new();
+        let load = || async {
+            HistoryManager::new_with_history(
+                store.clone(),
+                InMemoryStateStore::new(),
+                "thread-1".into(),
+            )
+            .await
+            .expect("load history manager")
+        };
+        let records = |hm: &HistoryManager<_, _>| {
+            hm.history
+                .borrow()
+                .iter()
+                .filter(|m| matches!(m, InfinityMessage::SystemPrompt { .. }))
+                .count()
+        };
+
+        // A new root records the configured prompt, as a plain append before
+        // its first input; a later configuration change does not affect it.
+        let hm = load().await;
+        hm.ensure_system_prompt("prompt v1".to_owned());
+        hm.ensure_system_prompt("prompt v2".to_owned());
+        assert_eq!(hm.system_prompt(), "prompt v1");
+        assert_eq!(records(&hm), 1);
+        hm.handle_input(
+            InfinityMessage::User {
+                content: UserContent::text("hi"),
+            },
+            "m1".to_owned(),
+        )
+        .await
+        .expect("handle input");
+        // The record is not rendered to the model.
+        assert_eq!(
+            hm.model_history(true).0.len(),
+            2,
+            "thread info + user message"
+        );
+        hm.mark_inputs_model_validated();
+        hm.sync().await.expect("sync");
+
+        // Persisted, so a reloaded thread (or a child inheriting this
+        // history) keeps it.
+        let reloaded = load().await;
+        reloaded.ensure_system_prompt("prompt v2".to_owned());
+        assert_eq!(reloaded.system_prompt(), "prompt v1");
+
+        // Compacting past the record keeps the prompt, and the compaction
+        // snapshots it: a view loaded from that cutoff (no record left in
+        // it) still runs under the recorded prompt, without recording again.
+        assert!(reloaded.compact("summary", 2).await.expect("compact"));
+        assert_eq!(reloaded.system_prompt(), "prompt v1");
+        let after_compaction = load().await;
+        assert_eq!(
+            records(&after_compaction),
+            0,
+            "the record was compacted away"
+        );
+        after_compaction.ensure_system_prompt("prompt v2".to_owned());
+        assert_eq!(after_compaction.system_prompt(), "prompt v1");
+        assert_eq!(records(&after_compaction), 0);
+    }
+
+    /// A compaction whose cutoff is at or before the one already applied
+    /// (a stale compaction thread finishing late, or a redelivered report)
+    /// is ignored: applying it would put an older summary in front of the
+    /// newer one and record it as the latest compaction.
+    #[tokio::test]
+    async fn stale_compaction_is_ignored() {
+        let store = InMemoryConversationStore::new();
+        let hm = make_history(&store, vec![]).await;
+        for i in 0..4 {
+            hm.handle_input(
+                InfinityMessage::User {
+                    content: UserContent::text(format!("msg {i}")),
+                },
+                format!("m{i}"),
+            )
+            .await
+            .expect("handle input");
+        }
+        hm.mark_inputs_model_validated();
+        hm.sync().await.expect("sync");
+
+        assert!(hm.compact("newer summary", 3).await.expect("compact"));
+        assert!(!hm.compact("older summary", 2).await.expect("compact stale"));
+        assert!(
+            !hm.compact("newer summary", 3)
+                .await
+                .expect("compact duplicate")
+        );
+
+        let head = format!("{:?}", hm.history.borrow().first());
+        assert!(head.contains("newer summary"), "{head}");
+        assert!(
+            !format!("{:?}", hm.history.borrow()).contains("older summary"),
+            "the stale summary must not be applied"
+        );
+        let latest = store
+            .load_latest_compaction_summary_up_to(ThreadId::from_ref("thread-1"), None)
+            .await
+            .expect("load")
+            .expect("a compaction");
+        assert_eq!(
+            (latest.summary.as_str(), latest.up_to_order),
+            ("newer summary", 3)
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_is_dropped_from_model_history_after_compaction() {
+        let store = InMemoryConversationStore::new();
+        let hm = make_history(
+            &store,
+            vec![Message::User {
+                content: vec![UserContent::text("do the thing")],
+            }],
+        )
+        .await;
+        let reasoning = |sig: &str| {
+            StreamChunk::Reasoning(
+                infinity_provider_protocol::message::Reasoning::new_with_signature(
+                    "thinking",
+                    Some(sig.to_owned()),
+                ),
+            )
+        };
+        let replayed = |hm: &HistoryManager<_, _>| -> Vec<String> {
+            hm.model_history(true)
+                .0
+                .iter()
+                .filter_map(|m| match m {
+                    Message::Assistant { content } => match content.first() {
+                        Some(AssistantContent::Reasoning(r)) => {
+                            r.first_signature().map(str::to_owned)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+        let commit = |hm: &HistoryManager<_, _>| {
+            hm.mark_inputs_model_validated();
+            hm.flush_turn();
+        };
+
+        // A completed round: replayed under the same view, after the thread
+        // info message.
+        let (messages, watermark) = hm.model_history(true);
+        assert!(matches!(
+            &messages[0],
+            Message::User { content } if matches!(&content[0], UserContent::Text(t) if t.text.contains("[Thread info]"))
+        ));
+        hm.handle_completion(&reasoning("before"), None, &watermark);
+        commit(&hm);
+        assert_eq!(replayed(&hm), ["before"]);
+
+        // A request is built, then compaction is applied while its response
+        // streams. The reasoning it produces is bound to the *old* prefix,
+        // so it must be recorded under the request's watermark and dropped
+        // along with the earlier reasoning.
+        let (_, in_flight) = hm.model_history(true);
+        hm.sync().await.expect("sync");
+        assert!(hm.compact("summary", 1).await.expect("compact"));
+        hm.handle_completion(&reasoning("during"), None, &in_flight);
+        commit(&hm);
+        assert!(replayed(&hm).is_empty(), "got {:?}", replayed(&hm));
+
+        // Reasoning from requests built after compaction is replayed again.
+        let (_, after) = hm.model_history(true);
+        hm.handle_completion(&reasoning("after"), None, &after);
+        commit(&hm);
+        assert_eq!(replayed(&hm), ["after"]);
+    }
+
+    #[tokio::test]
     async fn discard_turn_drops_buffer_leaving_history_clean() {
         let store = InMemoryConversationStore::new();
         let hm = make_history(
@@ -2285,7 +2683,7 @@ mod tests {
         .await;
 
         let text = StreamChunk::Text("partial answer".to_owned());
-        hm.handle_completion(&text, None);
+        hm.handle_completion(&text, None, &ContextWatermark::Uncompacted);
         assert_eq!(hm.turn_buffer.borrow().len(), 1);
 
         hm.discard_turn();
@@ -2320,8 +2718,8 @@ mod tests {
                 Some("sig".to_owned()),
             ),
         );
-        hm.handle_completion(&text, None);
-        hm.handle_completion(&reasoning, None);
+        hm.handle_completion(&text, None, &ContextWatermark::Uncompacted);
+        hm.handle_completion(&reasoning, None, &ContextWatermark::Uncompacted);
         assert_eq!(hm.turn_buffer.borrow().len(), 2);
 
         hm.flush_turn_trimming_reasoning();
@@ -2336,6 +2734,7 @@ mod tests {
             history.last(),
             Some(InfinityMessage::Assistant {
                 content: AssistantContent::Text(t),
+                ..
             }) if t.text == "here is the answer"
         ));
     }
@@ -2363,9 +2762,9 @@ mod tests {
             )
         };
         let empty_text = StreamChunk::Text("  ".to_owned());
-        hm.handle_completion(&reasoning("first"), None);
-        hm.handle_completion(&empty_text, None);
-        hm.handle_completion(&reasoning("second"), None);
+        hm.handle_completion(&reasoning("first"), None, &ContextWatermark::Uncompacted);
+        hm.handle_completion(&empty_text, None, &ContextWatermark::Uncompacted);
+        hm.handle_completion(&reasoning("second"), None, &ContextWatermark::Uncompacted);
 
         hm.flush_turn_trimming_reasoning();
 
@@ -2390,7 +2789,7 @@ mod tests {
         assert_eq!(hm.current_turn_view().len(), 1);
 
         let text = StreamChunk::Text("streaming...".to_owned());
-        hm.handle_completion(&text, None);
+        hm.handle_completion(&text, None, &ContextWatermark::Uncompacted);
 
         // Mid-turn the view includes the buffered partial message even though
         // it is not yet in committed history (for subscriber replay).
@@ -2755,6 +3154,7 @@ mod tests {
             Some(SyntheticKind::Tagged(TaggedSyntheticKind::ThreadReport {
                 tool_call_id: "tc-sub".into(),
                 child_thread_id: "thread-1".into(),
+                closed: false,
             })),
         );
 
@@ -2793,6 +3193,7 @@ mod tests {
             Some(SyntheticKind::Tagged(TaggedSyntheticKind::ThreadReport {
                 tool_call_id: "tc-sub".into(),
                 child_thread_id: "thread-1".into(),
+                closed: false,
             })),
         );
 
@@ -3122,6 +3523,7 @@ mod tests {
             user_id: None,
             thread_stack: vec!["thread-1".into()],
             safe_spawn_point: None,
+            system_prompt: "test system prompt".to_owned(),
         }
     }
 
@@ -3164,7 +3566,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3223,7 +3624,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3285,7 +3685,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3368,7 +3767,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3483,7 +3881,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3607,7 +4004,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3653,7 +4049,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3709,7 +4104,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3810,7 +4204,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3910,7 +4303,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4035,7 +4427,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4098,7 +4489,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4170,7 +4560,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4200,6 +4589,7 @@ mod tests {
                         history.last(),
                         Some(InfinityMessage::Assistant {
                             content: AssistantContent::Reasoning(_),
+                            ..
                         })
                     ),
                     "history must not end on a reasoning block, got: {:?}",
@@ -4209,6 +4599,7 @@ mod tests {
                     history.last(),
                     Some(InfinityMessage::Assistant {
                         content: AssistantContent::Text(t),
+                        ..
                     }) if t.text == "here is the answer"
                 ));
             })
@@ -4259,7 +4650,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4295,6 +4685,7 @@ mod tests {
                 m,
                 InfinityMessage::Assistant {
                     content: AssistantContent::Reasoning(r),
+                    ..
                 } if r == expected
             )
         })
@@ -4368,6 +4759,7 @@ mod tests {
                 m,
                 InfinityMessage::Assistant {
                     content: AssistantContent::Reasoning(_),
+                    ..
                 }
             )),
             "unsigned reasoning must not be committed, got: {history:?}"
@@ -4424,7 +4816,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4496,7 +4887,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4609,7 +4999,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4687,7 +5076,7 @@ mod tests {
                 let handle = tokio::task::spawn_local(async move {
                     let stream = run_completion(
                         &provider, "mock", false, &hm, &tool_names, &tool_defs, &tool_registry,
-                        &ctx, None, cancel_rx,
+                        &ctx, cancel_rx,
                     );
                     tokio::pin!(stream);
                     let mut got_done = false;
@@ -4807,6 +5196,7 @@ mod tests {
                 user_id: None,
                 thread_stack,
                 safe_spawn_point: None,
+                system_prompt: "test system prompt".to_owned(),
             },
             rx,
         )
@@ -5002,7 +5392,6 @@ mod tests {
             &tool_defs,
             &tool_registry,
             &ctx,
-            None,
             cancel_rx,
         );
         tokio::pin!(stream);
@@ -5122,16 +5511,17 @@ mod tests {
             t: &ThreadId<str>,
             summary: &str,
             up_to_order: i64,
+            system_prompt: Option<&str>,
         ) -> Result<(), Self::Error> {
             self.inner
-                .save_compaction_summary(t, summary, up_to_order)
+                .save_compaction_summary(t, summary, up_to_order, system_prompt)
                 .await
         }
         async fn load_latest_compaction_summary_up_to(
             &self,
             t: &ThreadId<str>,
             up_to_order: Option<i64>,
-        ) -> Result<Option<(String, i64)>, Self::Error> {
+        ) -> Result<Option<crate::stores::CompactionSummary>, Self::Error> {
             self.inner
                 .load_latest_compaction_summary_up_to(t, up_to_order)
                 .await
@@ -5774,7 +6164,11 @@ mod tests {
         let store = InMemoryConversationStore::new();
         let hm = make_history(&store, vec![]).await;
         add_user_input(&hm, "pending input", "msg-1").await;
-        hm.handle_completion(&StreamChunk::Text("model output".to_owned()), None);
+        hm.handle_completion(
+            &StreamChunk::Text("model output".to_owned()),
+            None,
+            &ContextWatermark::Uncompacted,
+        );
         // Flushing without validating the pending input first violates
         // sequentiality.
         hm.flush_turn();

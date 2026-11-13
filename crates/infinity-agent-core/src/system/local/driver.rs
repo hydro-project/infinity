@@ -78,12 +78,6 @@ pub enum ThreadLifecycleState {
     Idle,
 }
 
-fn is_compaction_complete(msg: &InputMessage) -> bool {
-    msg.synthetic
-        .as_ref()
-        .is_some_and(SyntheticKind::is_compaction_complete)
-}
-
 pub(crate) async fn drive_thread<C, S, H, O>(
     inner: Rc<SystemInner<C, S, ChannelSender, H>>,
     thread_id: ThreadId,
@@ -283,11 +277,19 @@ pub(crate) async fn drive_thread<C, S, H, O>(
         };
 
         // Reset the compaction trigger (and the stale token count) once a
-        // compaction round-trips: the next completion reports fresh usage.
+        // compaction round-trips — its thread's close report, which this
+        // step applies: the next completion reports fresh usage.
         for (msg, _) in &new_inputs {
-            if is_compaction_complete(msg) {
-                compaction_triggered = false;
-                total_tokens = 0;
+            match thread.is_compaction_report(msg).await {
+                Ok(true) => {
+                    compaction_triggered = false;
+                    total_tokens = 0;
+                }
+                Ok(false) => {}
+                Err(e) => tracing::warn!(
+                    %thread_id,
+                    "could not check for a compaction report: {e}"
+                ),
             }
         }
 

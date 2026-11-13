@@ -1260,17 +1260,20 @@ impl ConversationStore for PersistentConversationStore {
         thread_id: &ThreadId<str>,
         summary: &str,
         up_to_order: i64,
+        system_prompt: Option<&str>,
     ) -> Result<(), MemoryError> {
         self.ensure_thread_loaded(thread_id)?;
+        // One log line carries the summary and its prompt snapshot.
         self.append_log(
             thread_id,
             &[ThreadLogEntry::CompactionSummary {
                 summary: summary.to_owned(),
                 up_to_order,
+                system_prompt: system_prompt.map(str::to_owned),
             }],
         )?;
         self.core
-            .save_compaction_summary(thread_id, summary, up_to_order)
+            .save_compaction_summary(thread_id, summary, up_to_order, system_prompt)
             .await?;
         Ok(())
     }
@@ -1279,7 +1282,7 @@ impl ConversationStore for PersistentConversationStore {
         &self,
         thread_id: &ThreadId<str>,
         up_to_order: Option<i64>,
-    ) -> Result<Option<(String, i64)>, MemoryError> {
+    ) -> Result<Option<CompactionSummary>, MemoryError> {
         self.ensure_thread_loaded(thread_id)?;
         Ok(self
             .core
@@ -1784,7 +1787,7 @@ mod tests {
             .expect("append root messages");
 
         store
-            .save_compaction_summary(ThreadId::from_ref("root"), "summary of old stuff", 2)
+            .save_compaction_summary(ThreadId::from_ref("root"), "summary of old stuff", 2, None)
             .await
             .expect("save compaction summary");
 
@@ -1796,6 +1799,7 @@ mod tests {
         assert_eq!(compacted_up_to, Some(2));
         if let InfinityMessage::Assistant {
             content: AssistantContent::Text(t),
+            ..
         } = &history[0]
         {
             assert!(t.text.contains("summary of old stuff"));
@@ -1828,7 +1832,7 @@ mod tests {
             .expect("append root messages");
 
         store
-            .save_compaction_summary(ThreadId::from_ref("root"), "compacted root", 2)
+            .save_compaction_summary(ThreadId::from_ref("root"), "compacted root", 2, None)
             .await
             .expect("save compaction summary");
 
@@ -1853,6 +1857,7 @@ mod tests {
         assert_eq!(history.len(), 3);
         if let InfinityMessage::Assistant {
             content: AssistantContent::Text(t),
+            ..
         } = &history[0]
         {
             assert!(t.text.contains("compacted root"));
@@ -1887,11 +1892,11 @@ mod tests {
             .expect("append root messages");
 
         store
-            .save_compaction_summary(ThreadId::from_ref("root"), "early summary", 2)
+            .save_compaction_summary(ThreadId::from_ref("root"), "early summary", 2, None)
             .await
             .expect("save early compaction summary");
         store
-            .save_compaction_summary(ThreadId::from_ref("root"), "later summary", 4)
+            .save_compaction_summary(ThreadId::from_ref("root"), "later summary", 4, None)
             .await
             .expect("save later compaction summary");
 
@@ -1916,6 +1921,7 @@ mod tests {
         assert_eq!(history.len(), 3);
         if let InfinityMessage::Assistant {
             content: AssistantContent::Text(t),
+            ..
         } = &history[0]
         {
             assert!(t.text.contains("later summary"));
@@ -1947,7 +1953,7 @@ mod tests {
             .await
             .expect("append root messages");
         store
-            .save_compaction_summary(ThreadId::from_ref("root"), "root compaction", 2)
+            .save_compaction_summary(ThreadId::from_ref("root"), "root compaction", 2, None)
             .await
             .expect("save root compaction summary");
 
@@ -1973,7 +1979,7 @@ mod tests {
             .await
             .expect("append child messages");
         store
-            .save_compaction_summary(&child, "child compaction", 2)
+            .save_compaction_summary(&child, "child compaction", 2, None)
             .await
             .expect("save child compaction summary");
 
@@ -1987,6 +1993,7 @@ mod tests {
         assert_eq!(compacted_up_to, Some(2));
         if let InfinityMessage::Assistant {
             content: AssistantContent::Text(t),
+            ..
         } = &history[0]
         {
             assert!(
@@ -2027,6 +2034,7 @@ mod tests {
                 } => t.text.clone(),
                 InfinityMessage::Assistant {
                     content: AssistantContent::Text(t),
+                    ..
                 } => t.text.clone(),
                 other => panic!("unexpected message {other:?}"),
             })
@@ -2057,7 +2065,7 @@ mod tests {
                 .await
                 .expect("append again");
             store
-                .save_compaction_summary(root, "summary", 2)
+                .save_compaction_summary(root, "summary", 2, None)
                 .await
                 .expect("compaction");
             store.set_thread_title(root, "My session");
@@ -2250,7 +2258,8 @@ mod tests {
             store
                 .load_latest_compaction_summary_up_to(root, None)
                 .await
-                .expect("compaction"),
+                .expect("compaction")
+                .map(|c| (c.summary, c.up_to_order)),
             Some(("old summary".to_owned(), 1))
         );
         assert_eq!(

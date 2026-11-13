@@ -277,6 +277,7 @@ mod tests {
                 .map(rap_protocol::ThreadId::from)
                 .collect(),
             safe_spawn_point: None,
+            system_prompt: "test system prompt".to_owned(),
         }
     }
 

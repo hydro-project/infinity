@@ -16,11 +16,25 @@ struct ToolCallState {
     input_json: String,
 }
 
-/// An in-progress reasoning content block.
+/// The text of an in-progress reasoning segment (closed by its signature
+/// delta, or by the end of the content block).
 #[derive(Default)]
 struct ReasoningState {
     text: String,
-    signature: Option<String>,
+}
+
+/// Build the [`StreamChunk::Reasoning`] for one reasoning segment. Signed
+/// segments are always kept — even with empty (summarized-away) text — since
+/// later segments' signatures can be bound to them; an unsigned empty
+/// segment carries nothing and yields `None`.
+fn signed_reasoning(text: String, signature: Option<String>) -> Option<StreamChunk> {
+    if text.is_empty() && signature.is_none() {
+        return None;
+    }
+    Some(StreamChunk::Reasoning(Reasoning {
+        id: None,
+        content: vec![ReasoningContent::Text { text, signature }],
+    }))
 }
 
 /// Finalize a completed tool-use content block into a full tool call.
@@ -139,9 +153,20 @@ pub(crate) fn convert_stream(response: ConverseStreamResponse) -> ModelStream {
                                 }
                             }
                             bedrock::ReasoningContentBlockDelta::Signature(signature) => {
-                                reasoning
-                                    .get_or_insert_with(ReasoningState::default)
-                                    .signature = Some(signature);
+                                // A signature closes one reasoning segment. A
+                                // single Bedrock content block can carry
+                                // several signed segments (e.g. a `thinking`
+                                // segment followed by a `narration` segment
+                                // whose signature is bound to it), so each one
+                                // must be kept as its own signed block —
+                                // merging them and keeping only the last
+                                // signature makes the server reject the
+                                // history later ("The `thinking` block that
+                                // preceded this one ... is missing").
+                                let text = reasoning.take().map(|state| state.text).unwrap_or_default();
+                                if let Some(chunk) = signed_reasoning(text, Some(signature)) {
+                                    yield Ok(chunk);
+                                }
                             }
                             _ => {}
                         },
@@ -156,16 +181,13 @@ pub(crate) fn convert_stream(response: ConverseStreamResponse) -> ModelStream {
                     if let Some(state) = tool_call.take() {
                         yield finish_tool_call(state);
                     }
+                    // Reasoning text after the last signature has no
+                    // signature; it is yielded unsigned (agent-core skips
+                    // unsigned reasoning, so it is never replayed).
                     if let Some(state) = reasoning.take()
-                        && !state.text.is_empty()
+                        && let Some(chunk) = signed_reasoning(state.text, None)
                     {
-                        yield Ok(StreamChunk::Reasoning(Reasoning {
-                            id: None,
-                            content: vec![ReasoningContent::Text {
-                                text: state.text,
-                                signature: state.signature,
-                            }],
-                        }));
+                        yield Ok(chunk);
                     }
                 }
                 bedrock::ConverseStreamOutput::MessageStop(event) => match event.stop_reason {
@@ -233,6 +255,24 @@ mod tests {
             err.to_string().contains("broken"),
             "error should name the tool: {err}"
         );
+    }
+
+    #[test]
+    fn signed_empty_reasoning_segment_is_kept() {
+        // Later segments' signatures may be bound to this one, so it must
+        // survive even without text.
+        let chunk = signed_reasoning(String::new(), Some("sig".to_owned()))
+            .expect("signed segment must be kept");
+        let StreamChunk::Reasoning(r) = chunk else {
+            panic!("expected reasoning chunk");
+        };
+        assert_eq!(r.first_signature(), Some("sig"));
+        assert_eq!(r.first_text(), Some(""));
+    }
+
+    #[test]
+    fn unsigned_empty_reasoning_segment_is_dropped() {
+        assert!(signed_reasoning(String::new(), None).is_none());
     }
 
     #[test]

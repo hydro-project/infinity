@@ -4,6 +4,15 @@ expression: post_compaction_req.chat_history
 ---
 [
   {
+    "role": "user",
+    "content": [
+      {
+        "type": "text",
+        "text": "[Thread info] The root thread ID of this conversation is `root`. Unless a later message tells you that you are inside another thread, you are in the root thread: your current thread ID is `root`."
+      }
+    ]
+  },
+  {
     "role": "assistant",
     "content": [
       {
