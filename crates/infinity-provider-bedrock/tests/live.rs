@@ -30,7 +30,7 @@ fn request(prompt: impl Into<String>) -> CompletionRequest {
     }
 }
 
-/// An input far beyond the model's 200k-token context window must be
+/// An input far beyond the model's context window must be
 /// classified as [`ErrorClass::ContextOverflow`] — this is what lets
 /// agent-core recover from oversized inputs instead of hanging.
 #[tokio::test]
@@ -92,4 +92,62 @@ async fn small_request_streams_text() {
         }
     }
     assert!(!text.is_empty(), "expected some streamed text");
+}
+
+/// Discovery lists global inference profiles, including [`MODEL`].
+#[tokio::test]
+async fn list_models_discovers_global_profiles() {
+    let models = BedrockProvider::from_env()
+        .list_models()
+        .await
+        .expect("list models");
+    assert!(
+        models.iter().all(|m| m.model_id.starts_with("global.")),
+        "only global profiles expected: {models:?}"
+    );
+    assert!(
+        models.iter().any(|m| m.model_id == MODEL),
+        "{MODEL} not discovered: {models:?}"
+    );
+}
+
+/// Every discovered model must accept the request parameters the provider
+/// derives for it (thinking config, beta flags, max tokens) — these come
+/// from rules over the model info, not a per-model list, so check them
+/// against the real service.
+#[tokio::test]
+async fn every_listed_model_accepts_its_default_params() {
+    let provider = BedrockProvider::from_env();
+    let models = provider.list_models().await.expect("list models");
+    let mut failures = Vec::new();
+    for model in &models {
+        let request = CompletionRequest {
+            additional_params: None,
+            max_tokens: None,
+            ..request("Reply with the single word: ok")
+        };
+        let result = match provider.invoke_model(&model.model_id, request).await {
+            Ok(mut stream) => {
+                let mut result = Ok(());
+                while let Some(item) = stream.next().await {
+                    if let Err(e) = item {
+                        result = Err(e);
+                        break;
+                    }
+                }
+                result
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result
+            && e.class() == ErrorClass::Fatal
+        {
+            failures.push(format!("{}: {e}", model.model_id));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "models rejected requests:\n{}",
+        failures.join("\n")
+    );
 }
