@@ -16,7 +16,7 @@ Each time you start a conversation with the agent, it creates a session. You can
 
 Each session has its own conversation history and thread tree. The session picker shows all your sessions sorted by last activity, so you can quickly jump back to whatever you were working on.
 
-Activity timestamps update when user input is processed, before the model finishes responding, and again when a response completes.
+A session's last-activity time updates when you send a message and again when the agent finishes responding.
 
 ## Backgrounding a Busy Agent
 

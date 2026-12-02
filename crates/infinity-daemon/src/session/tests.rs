@@ -288,6 +288,11 @@ async fn user_input_broadcasts_updated_session_timestamp() {
             tokio::task::yield_now().await;
             let (updates_tx, mut updates_rx) = mpsc::unbounded_channel();
             manager.list_sessions(Some(updates_tx)).await;
+            // Drop notifications still queued from setup: the broadcaster reads
+            // `last_updated` lazily, so they would carry the new timestamp and
+            // mask a missing notification from `on_event`.
+            tokio::task::yield_now().await;
+            while updates_rx.try_recv().is_ok() {}
             let observer = DaemonObserver {
                 subscribers: Default::default(),
                 conversation_store: manager.conversation_store.clone(),
