@@ -209,7 +209,25 @@ pub async fn spawn(config: &'static Config) -> Result<SlackIo, crate::BoxError> 
             thread_ts: &str,
             streams: &mut std::collections::HashMap<String, StreamState>,
         ) -> Option<String> {
-            match slack.start_stream(channel, thread_ts, None).await {
+            let recipient_user_id = {
+                let rt = infinity_slack_dataflow::runtime::get();
+                rt.recipient_users
+                    .lock()
+                    .expect("bug: lock poisoned")
+                    .get(thread_ts)
+                    .cloned()
+            };
+            let Some(recipient_user_id) = recipient_user_id.filter(|id| !id.is_empty()) else {
+                tracing::error!(
+                    thread_ts,
+                    "cannot start Slack stream without a recipient user"
+                );
+                return None;
+            };
+            match slack
+                .start_stream(channel, thread_ts, &recipient_user_id, None)
+                .await
+            {
                 Ok(Some(ts)) => {
                     streams.insert(
                         thread_ts.to_owned(),

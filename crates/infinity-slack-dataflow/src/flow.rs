@@ -81,6 +81,10 @@ pub fn slack_dataflow<'a, P: 'a>(
             .lock()
             .expect("bug: lock poisoned")
             .insert(event.thread_ts.clone(), event.channel.clone());
+        rt.recipient_users
+            .lock()
+            .expect("bug: lock poisoned")
+            .insert(event.thread_ts.clone(), event.user.clone());
 
         // Parse action_id: "choice_{choice_id}_{selected_index}"
         let action_id = event.action_id.unwrap_or_default();
@@ -165,6 +169,10 @@ pub fn slack_dataflow<'a, P: 'a>(
             .lock()
             .expect("bug: lock poisoned")
             .insert(event.thread_ts.clone(), event.channel.clone());
+        rt.recipient_users
+            .lock()
+            .expect("bug: lock poisoned")
+            .insert(event.thread_ts.clone(), event.user.clone());
 
         let existing = {
             let sessions = rt.sessions.lock().expect("bug: lock poisoned");

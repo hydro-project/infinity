@@ -49,6 +49,7 @@ struct AuthTestResponse {
 struct StartStreamRequest<'a> {
     channel: &'a str,
     thread_ts: &'a str,
+    recipient_user_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     recipient_team_id: Option<&'a str>,
 }
@@ -143,14 +144,16 @@ impl SlackClient {
 
     /// Start a streaming message in a thread. Returns the message ts.
     ///
-    /// `chat.startStream` requires a `recipient_team_id` when streaming into a
-    /// DM / assistant thread; when the caller doesn't supply one we fall back
-    /// to the bot's own workspace team id (captured at `auth.test`), which is
-    /// correct for single-workspace installs.
+    /// `chat.startStream` requires the Slack user receiving the streamed
+    /// response. `recipient_team_id` is also required for some DM / assistant
+    /// threads; when the caller doesn't supply one we fall back to the bot's own
+    /// workspace team id (captured at `auth.test`), which is correct for
+    /// single-workspace installs.
     pub async fn start_stream(
         &self,
         channel: &str,
         thread_ts: &str,
+        recipient_user_id: &str,
         team_id: Option<&str>,
     ) -> Result<Option<String>, BoxError> {
         let recipient_team_id = team_id
@@ -162,6 +165,7 @@ impl SlackClient {
                 &StartStreamRequest {
                     channel,
                     thread_ts,
+                    recipient_user_id,
                     recipient_team_id,
                 },
             )
@@ -446,5 +450,26 @@ impl SlackClient {
             resp.error.as_deref().unwrap_or("unknown")
         );
         self.stop_stream(channel, ts).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StartStreamRequest;
+
+    #[test]
+    fn start_stream_request_includes_recipient_user() {
+        let request = StartStreamRequest {
+            channel: "C123",
+            thread_ts: "123.456",
+            recipient_user_id: "U123",
+            recipient_team_id: Some("T123"),
+        };
+
+        let value = serde_json::to_value(request).expect("request should serialize");
+        assert_eq!(value["channel"], "C123");
+        assert_eq!(value["thread_ts"], "123.456");
+        assert_eq!(value["recipient_user_id"], "U123");
+        assert_eq!(value["recipient_team_id"], "T123");
     }
 }

@@ -23,6 +23,9 @@ pub struct Runtime {
     pub pending_input: Arc<Mutex<HashMap<String, String>>>,
     /// Per-thread channel mapping (thread_ts → channel_id).
     pub channels: Arc<Mutex<HashMap<String, String>>>,
+    /// Per-thread recipient mapping (thread_ts → Slack user ID). Slack's
+    /// streaming API requires this separately from the channel ID.
+    pub recipient_users: Arc<Mutex<HashMap<String, String>>>,
     /// Per-thread flag: true if a tool call happened in the current response turn.
     pub had_tool_call: Arc<Mutex<HashMap<String, bool>>>,
     /// Tracks posted choice-button messages so they can be dismissed when the
@@ -57,6 +60,7 @@ pub fn init(config: &'static Config, sessions: Arc<Mutex<SessionStore>>) {
         sessions,
         pending_input: Arc::new(Mutex::new(HashMap::new())),
         channels: Arc::new(Mutex::new(HashMap::new())),
+        recipient_users: Arc::new(Mutex::new(HashMap::new())),
         had_tool_call: Arc::new(Mutex::new(HashMap::new())),
         choice_messages: Arc::new(Mutex::new(HashMap::new())),
         default_model: Arc::new(Mutex::new(default_model)),
@@ -84,6 +88,7 @@ pub fn ensure_test_init() {
             sessions: Arc::new(Mutex::new(SessionStore::empty())),
             pending_input: Arc::new(Mutex::new(HashMap::new())),
             channels: Arc::new(Mutex::new(HashMap::new())),
+            recipient_users: Arc::new(Mutex::new(HashMap::new())),
             had_tool_call: Arc::new(Mutex::new(HashMap::new())),
             choice_messages: Arc::new(Mutex::new(HashMap::new())),
             default_model: Arc::new(Mutex::new(None)),
