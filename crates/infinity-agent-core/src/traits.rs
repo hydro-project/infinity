@@ -148,11 +148,32 @@ pub trait ConversationStore: Send + Sync + Clone {
         Ok((combined, None, ancestor_prefix_len))
     }
 
+    /// Append entries to a thread's own history. Each input from the input
+    /// queue (including interrupt markers the runtime injects into it)
+    /// carries the dedup id it arrived under; content the runtime creates
+    /// while processing (model output, synthetic tool results, the interrupt
+    /// marker that settles a tool call) carries `None`. Only the ids are
+    /// ever consulted by [`is_message_processed`](Self::is_message_processed).
     async fn append_messages(
         &self,
         session_id: &ThreadId<str>,
-        messages: Vec<(InfinityMessage, String)>,
+        messages: Vec<(InfinityMessage, Option<String>)>,
     ) -> Result<(), Self::Error>;
+
+    /// Whether a message with dedup id `message_id` has already been
+    /// persisted to `thread_id`'s own history.
+    ///
+    /// The runtime consults this for each incoming input it has not seen in
+    /// its own lifetime, so a redelivered input (after a crash, or a retried
+    /// delivery) is not appended twice. The answer is a point lookup against
+    /// the persisted history rather than a separately recorded set, so a
+    /// crash between two writes can never leave a message persisted without
+    /// its dedup id (or vice versa).
+    async fn is_message_processed(
+        &self,
+        thread_id: &ThreadId<str>,
+        message_id: &str,
+    ) -> Result<bool, Self::Error>;
 
     async fn spawn_thread(
         &self,
@@ -217,25 +238,15 @@ pub trait ConversationStore: Send + Sync + Clone {
     ) -> Result<Option<(String, i64)>, Self::Error>;
 }
 
-/// Key-value state store for processed message IDs, metadata, toolset caches
-/// (DynamoDB in Lambda, in-memory HashMap for CLI).
+/// Key-value state store for session metadata, active subscriptions and
+/// pending user choices (DynamoDB in Lambda, in-memory HashMap for CLI).
+///
+/// Processed message ids are deliberately *not* part of this store: they are
+/// looked up in the conversation history itself (see
+/// [`ConversationStore::is_message_processed`]).
 #[async_trait]
 pub trait StateStore: Send + Sync + Clone {
     type Error: std::error::Error + Send + Sync + 'static;
-
-    /// Durably deduplicated message IDs for this thread. Only inputs that are
-    /// not naturally idempotent are tracked (user text and subscription
-    /// events); tool results are deduplicated against history itself.
-    async fn get_processed_ids(
-        &self,
-        thread_id: &ThreadId<str>,
-    ) -> Result<std::collections::HashSet<String>, Self::Error>;
-
-    async fn add_processed_message_ids(
-        &self,
-        thread_id: &ThreadId<str>,
-        message_ids: Vec<String>,
-    ) -> Result<(), Self::Error>;
 
     async fn get_metadata(
         &self,

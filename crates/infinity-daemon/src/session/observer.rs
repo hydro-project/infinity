@@ -111,12 +111,11 @@ impl ThreadObserver for DaemonObserver {
                 // Only persist usage the provider actually reported; a
                 // response without usage metadata must not reset the stored
                 // total to zero.
-                if let Some(usage) = usage {
-                    self.conversation_store
-                        .set_total_tokens_used(thread_id, usage.total_tokens as usize);
-                }
-                self.conversation_store
-                    .set_last_updated(thread_id, &chrono::Utc::now().to_rfc3339());
+                self.conversation_store.record_completion(
+                    thread_id,
+                    usage.as_ref().map(|usage| usage.total_tokens as usize),
+                    &chrono::Utc::now().to_rfc3339(),
+                );
             }
             // Reset the persisted context usage once compaction is applied:
             // the stored pre-compaction total is stale and would otherwise be
