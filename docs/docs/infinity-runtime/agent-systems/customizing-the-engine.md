@@ -11,8 +11,8 @@ Tools and protocol integrations have dedicated pages: [Dynamic Thread Configurat
 ## Persistence Providers
 An agent system uses two stores with separate responsibilities:
 
-- **`ConversationStore`** persists messages, thread relationships, and compaction summaries.
-- **`StateStore`** persists processed IDs, thread metadata, active subscriptions, and pending user choices.
+- **`ConversationStore`** persists messages (inputs together with their dedup IDs, which is how redelivered inputs are recognized), thread relationships, and compaction summaries.
+- **`StateStore`** persists thread metadata, active subscriptions, and pending user choices.
 
 The runtime can resume a thread whenever both stores retain their state. The in-memory implementations are complete stores, but their contents belong to a single process, so a service with multiple workers should provide shared implementations:
 
