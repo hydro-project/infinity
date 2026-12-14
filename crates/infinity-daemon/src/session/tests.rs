@@ -51,16 +51,19 @@ async fn two_model_catalog(
         supports_image_input: false,
     };
     Arc::new(
-        ModelCatalog::new(vec![
-            (
-                "provider1".to_owned(),
-                Arc::new(SingleModelProvider::new(entry("model1"), model1)) as _,
-            ),
-            (
-                "provider2".to_owned(),
-                Arc::new(SingleModelProvider::new(entry("model2"), model2)) as _,
-            ),
-        ])
+        ModelCatalog::new(
+            vec![
+                (
+                    "provider1".to_owned(),
+                    Arc::new(SingleModelProvider::new(entry("model1"), model1)) as _,
+                ),
+                (
+                    "provider2".to_owned(),
+                    Arc::new(SingleModelProvider::new(entry("model2"), model2)) as _,
+                ),
+            ],
+            Vec::new(),
+        )
         .await
         .expect("build two-model catalog"),
     )

@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use infinity_protocol::ModelRef;
+use infinity_protocol::{ModelRef, ProviderFailure};
 use infinity_provider_protocol::remote::RemoteModelProvider;
 use infinity_provider_protocol::{ModelEntry, ModelProvider};
 use serde::{Deserialize, Serialize};
@@ -239,30 +239,51 @@ pub async fn spawn_provider(
     Ok((RemoteModelProvider::new(socket_path.trim()), child))
 }
 
-/// Spawn every provider in the config. Returns the `(provider_id, provider)`
-/// pairs for [`ModelCatalog::new`] plus the child process handles, which
-/// must be kept alive for as long as the providers are in use.
-pub async fn spawn_configured_providers(
-    config: &ProvidersConfig,
-) -> Result<
-    (
-        Vec<(String, Arc<dyn ModelProvider>)>,
-        Vec<tokio::process::Child>,
-    ),
-    BoxError,
-> {
-    let mut providers: Vec<(String, Arc<dyn ModelProvider>)> = Vec::new();
-    let mut children = Vec::new();
+/// Providers spawned from the config by [`spawn_configured_providers`].
+pub struct SpawnedProviders {
+    /// `(provider_id, provider)` pairs for [`ModelCatalog::new`], in config
+    /// order.
+    pub providers: Vec<(String, Arc<dyn ModelProvider>)>,
+    /// Child process handles, which must be kept alive for as long as the
+    /// providers are in use.
+    pub processes: Vec<tokio::process::Child>,
+    /// Providers that failed to start. These are skipped (the daemon runs
+    /// with the remaining providers) and reported to clients.
+    pub failures: Vec<ProviderFailure>,
+}
+
+/// Spawn every provider in the config. A provider that fails to start is
+/// logged and recorded in [`SpawnedProviders::failures`] rather than
+/// failing the whole daemon; [`ModelCatalog::new`] errors only if no
+/// provider ends up offering any model.
+pub async fn spawn_configured_providers(config: &ProvidersConfig) -> SpawnedProviders {
+    let mut spawned = SpawnedProviders {
+        providers: Vec::new(),
+        processes: Vec::new(),
+        failures: Vec::new(),
+    };
     for (provider_id, provider_config) in &config.providers {
-        let (provider, child) = spawn_provider(provider_id, &provider_config.command).await?;
-        tracing::info!(
-            "provider {provider_id} serving on {}",
-            provider.socket_path().display()
-        );
-        providers.push((provider_id.clone(), Arc::new(provider) as _));
-        children.push(child);
+        match spawn_provider(provider_id, &provider_config.command).await {
+            Ok((provider, child)) => {
+                tracing::info!(
+                    "provider {provider_id} serving on {}",
+                    provider.socket_path().display()
+                );
+                spawned
+                    .providers
+                    .push((provider_id.clone(), Arc::new(provider) as _));
+                spawned.processes.push(child);
+            }
+            Err(e) => {
+                tracing::error!("provider {provider_id} failed to start: {e}");
+                spawned.failures.push(ProviderFailure {
+                    provider_id: provider_id.clone(),
+                    error: e.to_string(),
+                });
+            }
+        }
     }
-    Ok((providers, children))
+    spawned
 }
 
 /// A model in the catalog, tagged with the provider that offers it.
@@ -280,13 +301,24 @@ pub struct ModelCatalog {
     models: Vec<CatalogModel>,
     /// The global default model, used for any thread without a selected model.
     default: ModelRef,
+    /// Configured providers that are unavailable (failed to start or to
+    /// list their models), in registration order.
+    failed_providers: Vec<ProviderFailure>,
 }
 
 impl ModelCatalog {
     /// Build a catalog from `(provider_id, provider)` pairs (in registration
     /// order). Provider ids must be stable, unique, and non-empty. The first
     /// model of the first provider becomes the global default.
-    pub async fn new(providers: Vec<(String, Arc<dyn ModelProvider>)>) -> Result<Self, BoxError> {
+    ///
+    /// `failed_providers` lists providers that already failed before reaching
+    /// the catalog (e.g. their process failed to spawn). A provider whose
+    /// `list_models` call fails is added to that list and skipped. Building
+    /// the catalog fails only if no models are available at all.
+    pub async fn new(
+        providers: Vec<(String, Arc<dyn ModelProvider>)>,
+        mut failed_providers: Vec<ProviderFailure>,
+    ) -> Result<Self, BoxError> {
         let mut provider_map: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
         let mut models = Vec::new();
 
@@ -300,32 +332,56 @@ impl ModelCatalog {
             if provider_map.contains_key(&provider_id) {
                 return Err(format!("duplicate model provider id: {provider_id}").into());
             }
-            for entry in provider
-                .list_models()
-                .await
-                .map_err(|e| format!("failed to list models from provider {provider_id}: {e}"))?
+            if failed_providers
+                .iter()
+                .any(|f| f.provider_id == provider_id)
             {
-                models.push(CatalogModel {
-                    provider_id: provider_id.clone(),
-                    entry,
-                });
+                return Err(format!("duplicate model provider id: {provider_id}").into());
             }
-            provider_map.insert(provider_id, provider);
+            match provider.list_models().await {
+                Ok(entries) => {
+                    for entry in entries {
+                        models.push(CatalogModel {
+                            provider_id: provider_id.clone(),
+                            entry,
+                        });
+                    }
+                    provider_map.insert(provider_id, provider);
+                }
+                Err(e) => {
+                    tracing::error!("failed to list models from provider {provider_id}: {e}");
+                    failed_providers.push(ProviderFailure {
+                        provider_id,
+                        error: format!("failed to list models: {e}"),
+                    });
+                }
+            }
         }
 
-        let default = models
-            .first()
-            .map(|m| ModelRef {
-                provider_id: m.provider_id.clone(),
-                model_id: m.entry.model_id.clone(),
-            })
-            .ok_or("no models available from any provider")?;
+        let Some(first) = models.first() else {
+            let mut msg = "no models available from any provider".to_owned();
+            for f in &failed_providers {
+                msg.push_str(&format!("\n  provider {}: {}", f.provider_id, f.error));
+            }
+            return Err(msg.into());
+        };
+        let default = ModelRef {
+            provider_id: first.provider_id.clone(),
+            model_id: first.entry.model_id.clone(),
+        };
 
         Ok(Self {
             providers: provider_map,
             models,
             default,
+            failed_providers,
         })
+    }
+
+    /// Configured providers that are unavailable (failed to start or to
+    /// list their models).
+    pub fn failed_providers(&self) -> &[ProviderFailure] {
+        &self.failed_providers
     }
 
     /// All available models, in registration order.
@@ -417,6 +473,113 @@ impl infinity_agent_core::system::ModelSource for CatalogModelSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use infinity_provider_protocol::{CompletionError, CompletionRequest, ModelStream};
+
+    /// A provider whose `list_models` returns a fixed result.
+    struct StaticProvider(Result<Vec<ModelEntry>, String>);
+
+    #[async_trait::async_trait]
+    impl ModelProvider for StaticProvider {
+        async fn list_models(&self) -> Result<Vec<ModelEntry>, BoxError> {
+            self.0.clone().map_err(Into::into)
+        }
+
+        async fn invoke_model(
+            &self,
+            _model_id: &str,
+            _request: CompletionRequest,
+        ) -> Result<ModelStream, CompletionError> {
+            Err(CompletionError::ResponseError(
+                "not used in catalog tests".to_owned(),
+            ))
+        }
+    }
+
+    fn entry(id: &str) -> ModelEntry {
+        ModelEntry {
+            model_id: id.to_owned(),
+            display_name: id.to_owned(),
+            context_window: 0,
+            max_output_tokens: None,
+            supports_image_input: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_skips_providers_that_fail_to_list_models() {
+        let catalog = ModelCatalog::new(
+            vec![
+                (
+                    "broken".to_owned(),
+                    Arc::new(StaticProvider(Err("boom".to_owned()))) as _,
+                ),
+                (
+                    "working".to_owned(),
+                    Arc::new(StaticProvider(Ok(vec![entry("m1")]))) as _,
+                ),
+            ],
+            vec![ProviderFailure {
+                provider_id: "unspawned".to_owned(),
+                error: "failed to spawn".to_owned(),
+            }],
+        )
+        .await
+        .expect("catalog with one working provider");
+
+        assert_eq!(catalog.default_ref().provider_id, "working");
+        assert_eq!(catalog.models().len(), 1);
+        assert!(catalog.provider("broken").is_none());
+        let failed: Vec<&str> = catalog
+            .failed_providers()
+            .iter()
+            .map(|f| f.provider_id.as_str())
+            .collect();
+        assert_eq!(failed, ["unspawned", "broken"]);
+        assert!(catalog.failed_providers()[1].error.contains("boom"));
+    }
+
+    #[tokio::test]
+    async fn catalog_errors_when_no_provider_works() {
+        let Err(err) = ModelCatalog::new(
+            vec![(
+                "broken".to_owned(),
+                Arc::new(StaticProvider(Err("boom".to_owned()))) as _,
+            )],
+            vec![ProviderFailure {
+                provider_id: "unspawned".to_owned(),
+                error: "failed to spawn".to_owned(),
+            }],
+        )
+        .await
+        else {
+            panic!("catalog without models should be an error");
+        };
+        let err = err.to_string();
+        assert!(err.contains("boom"), "error should list failures: {err}");
+        assert!(
+            err.contains("failed to spawn"),
+            "error should list failures: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_records_failed_providers_without_erroring() {
+        let mut config = ProvidersConfig::default();
+        config.upsert(
+            "missing".to_owned(),
+            ProviderConfig {
+                command: vec!["/nonexistent/infinity-test-provider".to_owned()],
+                crate_name: None,
+                git: None,
+                path: None,
+            },
+        );
+        let spawned = spawn_configured_providers(&config).await;
+        assert!(spawned.providers.is_empty());
+        assert!(spawned.processes.is_empty());
+        assert_eq!(spawned.failures.len(), 1);
+        assert_eq!(spawned.failures[0].provider_id, "missing");
+    }
 
     #[test]
     fn missing_providers_config_is_an_error() {

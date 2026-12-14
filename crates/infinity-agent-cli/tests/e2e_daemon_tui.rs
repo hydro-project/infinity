@@ -437,6 +437,80 @@ async fn spawn_two_provider_harness(
     (harness, ctrl1, ctrl2)
 }
 
+/// A provider whose `list_models` always fails, as if its backend were
+/// misconfigured.
+struct BrokenProvider;
+
+#[async_trait::async_trait]
+impl ModelProvider for BrokenProvider {
+    async fn list_models(&self) -> Result<Vec<ModelEntry>, BoxError> {
+        Err("credentials expired".into())
+    }
+
+    async fn invoke_model(
+        &self,
+        _model_id: &str,
+        _request: infinity_provider_protocol::CompletionRequest,
+    ) -> Result<infinity_provider_protocol::ModelStream, infinity_provider_protocol::CompletionError>
+    {
+        Err(infinity_provider_protocol::CompletionError::ResponseError(
+            "bug: broken provider has no models to invoke".to_owned(),
+        ))
+    }
+}
+
+/// A provider that fails to start doesn't stop the daemon: the client boots
+/// on the working provider's model, tells the user which provider is
+/// unavailable and why, and `/model` lists only the working models.
+#[tokio::test(start_paused = true)]
+async fn failed_provider_is_reported_at_startup() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (model, _ctrl) = mock_model();
+            let harness = E2eHarness::spawn_with_providers(
+                80,
+                16,
+                vec![
+                    ("broken".to_owned(), Arc::new(BrokenProvider) as _),
+                    (
+                        "mock".to_owned(),
+                        Arc::new(SingleModelProvider::new(
+                            ModelEntry {
+                                model_id: "mock-model".to_owned(),
+                                display_name: "Mock Model".to_owned(),
+                                context_window: 100_000,
+                                max_output_tokens: None,
+                                supports_image_input: true,
+                            },
+                            model,
+                        )) as _,
+                    ),
+                ],
+            )
+            .await;
+
+            let screen = harness.screen();
+            assert!(
+                screen.contains("Provider 'broken' is unavailable")
+                    && screen.contains("credentials expired"),
+                "startup should report the failed provider:\n{screen}"
+            );
+            assert_screen!("e2e_failed_provider_welcome", screen);
+
+            harness.type_str("/model");
+            harness.key(KeyCode::Enter);
+            harness.settle().await;
+            let screen = harness.screen();
+            assert!(
+                screen.contains("mock       Mock Model"),
+                "picker should list the working provider's model:\n{screen}"
+            );
+            assert_screen!("e2e_failed_provider_model_picker", screen);
+        })
+        .await;
+}
+
 /// Switching models between turns: the first turn runs on the default model,
 /// `/model` selects the second provider's model, and the next turn's request
 /// reaches the second provider (the respawned worker resolves the persisted

@@ -82,12 +82,21 @@ async fn start_daemon(model: MockCompletionModel) -> Result<TestDaemon, BoxError
 async fn start_daemon_with_providers(
     providers: Vec<(String, Arc<dyn ModelProvider>)>,
 ) -> Result<TestDaemon, BoxError> {
+    start_daemon_with_provider_failures(providers, vec![]).await
+}
+
+/// Like [`start_daemon_with_providers`], additionally recording providers
+/// that "failed to start" before reaching the catalog.
+async fn start_daemon_with_provider_failures(
+    providers: Vec<(String, Arc<dyn ModelProvider>)>,
+    provider_failures: Vec<infinity_protocol::ProviderFailure>,
+) -> Result<TestDaemon, BoxError> {
     let state_dir = tempfile::tempdir()?;
     let cwd = tempfile::tempdir()?;
 
     let bridge = infinity_rap_bridge::RapCallbackBridge::bind().await?;
     let callback_url = bridge.callback_url().to_owned();
-    let manager = SessionManager::with_providers(
+    let manager = SessionManager::with_provider_failures(
         SessionManagerConfig {
             state_dir: state_dir.path().to_path_buf(),
             callback_url,
@@ -98,6 +107,7 @@ async fn start_daemon_with_providers(
         },
         providers,
         vec![],
+        provider_failures,
     )
     .await?;
     let manager = rap_callback::serve_callbacks(bridge, manager);
@@ -755,6 +765,88 @@ async fn select_model_before_first_session() -> Result<(), BoxError> {
                 .await?;
             // After Connected, the pill still shows the selected model.
             expect(pill).to_contain_text("mock2: Second Model").await?;
+
+            harness.close().await?;
+            Ok(())
+        })
+        .await
+}
+
+/// A provider whose `list_models` always fails, as if its backend were
+/// misconfigured.
+struct BrokenProvider;
+
+#[async_trait::async_trait]
+impl ModelProvider for BrokenProvider {
+    async fn list_models(&self) -> Result<Vec<ModelEntry>, BoxError> {
+        Err("credentials expired".into())
+    }
+
+    async fn invoke_model(
+        &self,
+        _model_id: &str,
+        _request: infinity_provider_protocol::CompletionRequest,
+    ) -> Result<infinity_provider_protocol::ModelStream, infinity_provider_protocol::CompletionError>
+    {
+        Err(infinity_provider_protocol::CompletionError::ResponseError(
+            "bug: broken provider has no models to invoke".to_owned(),
+        ))
+    }
+}
+
+/// Providers that fail to start (spawn failure or `list_models` error) don't
+/// stop the daemon: the working provider's models are listed, and the model
+/// dropdown shows each failed provider as an unselectable row with its error.
+#[tokio::test]
+async fn model_dropdown_shows_failed_providers() -> Result<(), BoxError> {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (model, _ctrl) = mock_model();
+            let entry = ModelEntry {
+                model_id: "mock-model".to_owned(),
+                display_name: "Mock Model".to_owned(),
+                context_window: 100_000,
+                max_output_tokens: None,
+                supports_image_input: true,
+            };
+            let daemon = start_daemon_with_provider_failures(
+                vec![
+                    ("broken".to_owned(), Arc::new(BrokenProvider) as _),
+                    (
+                        "mock".to_owned(),
+                        Arc::new(SingleModelProvider::new(entry, model)) as _,
+                    ),
+                ],
+                vec![infinity_protocol::ProviderFailure {
+                    provider_id: "unspawned".to_owned(),
+                    error: "failed to spawn provider unspawned (missing-bin): not found".to_owned(),
+                }],
+            )
+            .await?;
+            let harness = BrowserHarness::launch().await?;
+            let page = harness.open(daemon.port).await?;
+
+            // The working provider's model becomes the default.
+            let pill = page.get_by_test_id("model-pill").await;
+            expect(pill.clone())
+                .to_contain_text("mock: Mock Model")
+                .await?;
+
+            pill.hover(None).await?;
+            expect(page.locator("[data-testid='model-option']").await)
+                .to_have_count(1)
+                .await?;
+            let failures = page.locator("[data-testid='model-provider-failure']").await;
+            expect(failures.clone()).to_have_count(2).await?;
+            expect(failures.first())
+                .to_contain_text("unspawned")
+                .await?;
+            expect(failures.last())
+                .to_contain_text("failed to list models: credentials expired")
+                .await?;
+
+            assert_screenshot(&page, "model-dropdown-failed-providers", &[]).await?;
 
             harness.close().await?;
             Ok(())

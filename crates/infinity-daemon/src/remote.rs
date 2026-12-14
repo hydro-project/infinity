@@ -520,6 +520,7 @@ async fn control_worker_inner(
     let DaemonMessage::Welcome {
         sessions,
         available_models,
+        failed_providers,
         ..
     } = welcome
     else {
@@ -533,7 +534,10 @@ async fn control_worker_inner(
     {
         let mut map = remotes.lock().expect("bug: mutex poisoned");
         if let Some(state) = map.get_mut(name) {
-            state.status = RemoteStatus::Connected { available_models };
+            state.status = RemoteStatus::Connected {
+                available_models,
+                failed_providers,
+            };
             state.sessions = sessions;
         }
     }

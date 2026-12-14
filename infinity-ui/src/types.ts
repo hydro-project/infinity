@@ -30,6 +30,15 @@ export interface ModelInfo {
   context_window: number;
 }
 
+/**
+ * A configured model provider that failed to start (or to list its models)
+ * when the daemon booted. Its models are missing from `available_models`.
+ */
+export interface ProviderFailure {
+  provider_id: string;
+  error: string;
+}
+
 /** Globally unique reference to a model: provider id + provider-scoped id. */
 export interface ModelRef {
   provider_id: string;
@@ -42,7 +51,12 @@ export interface ModelRef {
  */
 export type RemoteStatus =
   | "Connecting"
-  | { Connected: { available_models: ModelInfo[] } }
+  | {
+      Connected: {
+        available_models: ModelInfo[];
+        failed_providers?: ProviderFailure[];
+      };
+    }
   | { Disconnected: { reason: string } };
 
 export interface RemoteInfo {
@@ -72,6 +86,13 @@ export function remoteModels(status: RemoteStatus): ModelInfo[] {
     : [];
 }
 
+/** The remote's failed providers, or `[]` when it is not connected. */
+export function remoteFailedProviders(status: RemoteStatus): ProviderFailure[] {
+  return status !== "Connecting" && "Connected" in status
+    ? (status.Connected.failed_providers ?? [])
+    : [];
+}
+
 export interface TokenUsage {
   input_tokens: number | null;
   output_tokens: number | null;
@@ -97,6 +118,7 @@ export type DaemonMessage =
         default_context_window: number;
         provider_name: string;
         remotes: RemoteInfo[];
+        failed_providers?: ProviderFailure[];
       };
     }
   | {

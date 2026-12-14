@@ -232,6 +232,7 @@ fn devbox_remote() -> infinity_protocol::RemoteInfo {
                     context_window: 8_000,
                 },
             ],
+            failed_providers: Vec::new(),
         },
     }
 }
@@ -323,6 +324,44 @@ async fn model_picker_follows_session_host() {
         .expect("model switch should be forwarded");
     assert_eq!(picked.provider_id, "mock");
     assert_eq!(picked.model_id, "mock-mini");
+}
+
+/// `/model` on a remote session whose daemon has a failed provider warns
+/// about it above the picker, which still lists the remote's working models.
+#[tokio::test(start_paused = true)]
+async fn model_picker_reports_remote_failed_providers() {
+    let mut remote = devbox_remote();
+    if let infinity_protocol::RemoteStatus::Connected {
+        failed_providers, ..
+    } = &mut remote.status
+    {
+        failed_providers.push(infinity_protocol::ProviderFailure {
+            provider_id: "bedrock".to_owned(),
+            error: "failed to list models: credentials expired".to_owned(),
+        });
+    }
+    let h = TuiHarness::spawn_with(common::HarnessOptions {
+        remotes: vec![remote],
+        ..common::HarnessOptions::default()
+    })
+    .await;
+
+    load_remote_session(&h);
+    h.settle().await;
+
+    h.type_str("/model");
+    h.key(KeyCode::Enter);
+    h.settle().await;
+    let screen = h.screen();
+    assert!(
+        screen.contains("Provider 'bedrock' on remote 'devbox' is unavailable"),
+        "should warn about the remote's failed provider:\n{screen}"
+    );
+    assert!(
+        screen.contains("Remote Large") && screen.contains("Remote Small"),
+        "picker should still list the remote's models:\n{screen}"
+    );
+    insta::assert_snapshot!("model_picker_remote_failed_provider", screen);
 }
 
 /// The remote model list is refreshed from `RemotesUpdated`: a remote that
