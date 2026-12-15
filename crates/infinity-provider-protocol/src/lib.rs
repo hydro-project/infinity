@@ -109,8 +109,78 @@ impl<M: CompletionModel> ModelProvider for SingleModelProvider<M> {
     async fn invoke_model(
         &self,
         _model_id: &str,
-        request: CompletionRequest,
+        mut request: CompletionRequest,
     ) -> Result<ModelStream, CompletionError> {
+        // Callers (e.g. the agent loop) leave `max_tokens` unset; fall back to
+        // the advertised limit, since some backends (Anthropic) require one.
+        if request.max_tokens.is_none() {
+            request.max_tokens = self.entry.max_output_tokens;
+        }
         self.model.stream(request).await
+    }
+}
+
+#[cfg(test)]
+mod single_model_provider_tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// Records the `max_tokens` of the last request it was asked to stream.
+    #[derive(Default)]
+    struct RecordingModel {
+        max_tokens: Mutex<Option<Option<u64>>>,
+    }
+
+    #[async_trait]
+    impl CompletionModel for RecordingModel {
+        async fn stream(&self, request: CompletionRequest) -> Result<ModelStream, CompletionError> {
+            *self.max_tokens.lock().expect("bug: poisoned mutex") = Some(request.max_tokens);
+            Ok(Box::pin(futures_util::stream::empty()))
+        }
+    }
+
+    fn provider(max_output_tokens: Option<u64>) -> SingleModelProvider<RecordingModel> {
+        SingleModelProvider::new(
+            ModelEntry {
+                model_id: "m".to_owned(),
+                display_name: "M".to_owned(),
+                context_window: 1_000,
+                max_output_tokens,
+                supports_image_input: false,
+            },
+            RecordingModel::default(),
+        )
+    }
+
+    async fn sent_max_tokens(
+        provider: &SingleModelProvider<RecordingModel>,
+        max_tokens: Option<u64>,
+    ) -> Option<u64> {
+        let request = CompletionRequest {
+            max_tokens,
+            ..Default::default()
+        };
+        let _stream = provider
+            .invoke_model("m", request)
+            .await
+            .expect("bug: recording model never fails");
+        provider
+            .model
+            .max_tokens
+            .lock()
+            .expect("bug: poisoned mutex")
+            .expect("bug: model was not invoked")
+    }
+
+    #[tokio::test]
+    async fn unset_max_tokens_falls_back_to_entry_limit() {
+        assert_eq!(sent_max_tokens(&provider(Some(64)), None).await, Some(64));
+        assert_eq!(sent_max_tokens(&provider(None), None).await, None);
+    }
+
+    #[tokio::test]
+    async fn explicit_max_tokens_is_kept() {
+        assert_eq!(sent_max_tokens(&provider(Some(64)), Some(8)).await, Some(8));
     }
 }
