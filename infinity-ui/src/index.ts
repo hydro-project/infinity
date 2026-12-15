@@ -30,6 +30,7 @@ export type {
   SessionInfo,
   ModelInfo,
   ModelRef,
+  ProviderFailure,
   RemoteInfo,
   RemoteStatus,
   RemoteStatusKind,
@@ -41,7 +42,12 @@ export type {
   SpinnerState,
   MessageItem as MessageItemType,
 } from "./types";
-export { remoteStatusKind, remoteStatusLabel, remoteModels } from "./types";
+export {
+  remoteStatusKind,
+  remoteStatusLabel,
+  remoteModels,
+  remoteFailedProviders,
+} from "./types";
 
 // Protocol helpers
 export {

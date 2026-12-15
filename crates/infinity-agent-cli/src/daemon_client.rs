@@ -522,26 +522,35 @@ where
 {
     // Read Welcome
     let welcome = from_daemon.recv().await.ok_or("daemon disconnected")?;
-    let (model_name, context_window, sessions, available_models, provider_name, remotes) =
-        match welcome {
-            DaemonMessage::Welcome {
-                default_model_name,
-                default_context_window,
-                sessions,
-                available_models,
-                provider_name,
-                remotes,
-            } => (
-                default_model_name,
-                default_context_window,
-                sessions,
-                available_models,
-                provider_name,
-                remotes,
-            ),
-            DaemonMessage::Error { text, .. } => return Err(text.into()),
-            _ => return Err("expected Welcome from daemon".into()),
-        };
+    let (
+        model_name,
+        context_window,
+        sessions,
+        available_models,
+        provider_name,
+        remotes,
+        failed_providers,
+    ) = match welcome {
+        DaemonMessage::Welcome {
+            default_model_name,
+            default_context_window,
+            sessions,
+            available_models,
+            provider_name,
+            remotes,
+            failed_providers,
+        } => (
+            default_model_name,
+            default_context_window,
+            sessions,
+            available_models,
+            provider_name,
+            remotes,
+            failed_providers,
+        ),
+        DaemonMessage::Error { text, .. } => return Err(text.into()),
+        _ => return Err("expected Welcome from daemon".into()),
+    };
 
     let (display_tx, display_rx) = mpsc::unbounded_channel::<(Option<ThreadRef>, DisplayEvent)>();
     let (input_tx, input_rx) = mpsc::unbounded_channel::<String>();
@@ -561,6 +570,16 @@ where
 
     if let Some(info) = startup_info {
         let _ = display_tx.send((None, DisplayEvent::Info(info)));
+    }
+    // Let the user know why some configured providers' models are missing.
+    for failure in &failed_providers {
+        let _ = display_tx.send((
+            None,
+            DisplayEvent::Info(format!(
+                "✦ Provider '{}' is unavailable: {}",
+                failure.provider_id, failure.error
+            )),
+        ));
     }
 
     // If --session was provided, connect to it immediately (supports prefix matching).

@@ -15,6 +15,7 @@ import {
   MoonIcon,
   MonitorIcon,
   remoteModels,
+  remoteFailedProviders,
 } from "infinity-ui";
 import type {
   ClientMessage,
@@ -23,6 +24,7 @@ import type {
   SessionInfo,
   ModelInfo,
   ModelRef,
+  ProviderFailure,
   RemoteInfo,
   SpinnerState,
   MessageItemType as MessageItem,
@@ -77,6 +79,7 @@ export function App() {
   }, []);
   const [sessions, setSessions] = useState<Record<string, SessionInfo>>({});
   const [models, setModels] = useState<ModelInfo[]>([]);
+  const [failedProviders, setFailedProviders] = useState<ProviderFailure[]>([]);
   const [modelName, setModelName] = useState("");
   const [providerName, setProviderName] = useState("");
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
@@ -226,9 +229,11 @@ export function App() {
               default_context_window: number;
               provider_name: string;
               remotes: RemoteInfo[];
+              failed_providers?: ProviderFailure[];
             }>(m);
             setSessions(p.sessions);
             setModels(p.available_models);
+            setFailedProviders(p.failed_providers ?? []);
             setModelName(p.default_model_name);
             setProviderName(p.provider_name);
             setContextWindow(p.default_context_window);
@@ -791,6 +796,11 @@ export function App() {
     const remote = remotes.find((r) => r.name === currentHost);
     return remote ? remoteModels(remote.status) : [];
   })();
+  const currentFailedProviders: ProviderFailure[] = (() => {
+    if (!currentHost) return failedProviders;
+    const remote = remotes.find((r) => r.name === currentHost);
+    return remote ? remoteFailedProviders(remote.status) : [];
+  })();
 
   const handleMigrateConfirm = useCallback(
     (destination: string | null, cwd: string) => {
@@ -1022,39 +1032,55 @@ export function App() {
             {modelName && " \u00b7 "}
             {Math.round(contextPct)}% context
           </span>
-          {modelMenuOpen && currentModels.length > 0 && (
-            <div className={css.modelDropdown}>
-              <div className={css.modelDropdownPanel}>
-                {currentModels.map((m) => {
-                  const selected =
-                    m.provider_id === providerName &&
-                    m.display_name === modelName;
-                  return (
-                    <button
-                      key={`${m.provider_id}/${m.model_id}`}
-                      className={css.modelOption}
-                      data-testid="model-option"
-                      data-selected={selected || undefined}
-                      onClick={() => handleModelSelect(m)}
+          {modelMenuOpen &&
+            (currentModels.length > 0 || currentFailedProviders.length > 0) && (
+              <div className={css.modelDropdown}>
+                <div className={css.modelDropdownPanel}>
+                  {currentModels.map((m) => {
+                    const selected =
+                      m.provider_id === providerName &&
+                      m.display_name === modelName;
+                    return (
+                      <button
+                        key={`${m.provider_id}/${m.model_id}`}
+                        className={css.modelOption}
+                        data-testid="model-option"
+                        data-selected={selected || undefined}
+                        onClick={() => handleModelSelect(m)}
+                      >
+                        <span className={css.modelOptionProvider}>
+                          {m.provider_id}
+                        </span>
+                        <span className={css.modelOptionName}>
+                          {m.display_name}
+                        </span>
+                        <span className={css.modelOptionCtx}>
+                          {formatContextSize(m.context_window)}
+                        </span>
+                        <span className={css.modelOptionCheck}>
+                          {selected ? "\u2713" : ""}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  {currentFailedProviders.map((f) => (
+                    <div
+                      key={`failed/${f.provider_id}`}
+                      className={css.modelFailure}
+                      data-testid="model-provider-failure"
+                      title={f.error}
                     >
                       <span className={css.modelOptionProvider}>
-                        {m.provider_id}
+                        {f.provider_id}
                       </span>
-                      <span className={css.modelOptionName}>
-                        {m.display_name}
+                      <span className={css.modelFailureText}>
+                        unavailable: {f.error}
                       </span>
-                      <span className={css.modelOptionCtx}>
-                        {formatContextSize(m.context_window)}
-                      </span>
-                      <span className={css.modelOptionCheck}>
-                        {selected ? "\u2713" : ""}
-                      </span>
-                    </button>
-                  );
-                })}
+                    </div>
+                  ))}
+                </div>
               </div>
-            </div>
-          )}
+            )}
         </div>
         {sessionRef.current && (
           <button

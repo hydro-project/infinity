@@ -453,6 +453,11 @@ pub enum DaemonMessage {
         provider_name: String,
         #[serde(default)]
         remotes: Vec<RemoteInfo>,
+        /// Configured providers that failed to start or list their models.
+        /// The daemon still runs with the remaining providers; clients should
+        /// surface these so the user knows why models are missing.
+        #[serde(default)]
+        failed_providers: Vec<ProviderFailure>,
     },
     /// Broadcast: one or more sessions were created or updated.
     SessionsUpdated {
@@ -558,6 +563,15 @@ pub struct ModelInfo {
     pub context_window: usize,
 }
 
+/// A configured model provider that is unavailable because it failed to
+/// start (or to list its models) when the daemon booted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderFailure {
+    pub provider_id: String,
+    /// Human-readable description of the failure.
+    pub error: String,
+}
+
 /// Globally unique reference to a model: a provider id plus the model's
 /// provider-scoped id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -575,7 +589,12 @@ pub enum RemoteStatus {
     /// Connected; the remote's model catalog (from its `Welcome`) is known.
     /// Clients should present this list — rather than the local daemon's
     /// `available_models` — when the active session lives on this remote.
-    Connected { available_models: Vec<ModelInfo> },
+    Connected {
+        available_models: Vec<ModelInfo>,
+        /// Providers on the remote daemon that failed to start.
+        #[serde(default)]
+        failed_providers: Vec<ProviderFailure>,
+    },
     /// The control connection failed or dropped; `reason` is the last error.
     Disconnected { reason: String },
 }

@@ -325,6 +325,7 @@ pub async fn handle_client_channels(
             default_context_window: default_entry.context_window,
             provider_name: mgr.catalog.default_ref().provider_id.clone(),
             remotes,
+            failed_providers: mgr.catalog.failed_providers().to_vec(),
         });
     }
 

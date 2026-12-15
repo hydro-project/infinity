@@ -117,11 +117,16 @@ impl SessionManager {
         // Spawn the model providers configured in `~/.infinity/providers.json`
         // (each runs as a separate process serving a Unix socket) and register
         // them. Provider ids are the config keys; the first model of the
-        // first provider is the global default.
+        // first provider is the global default. Providers that fail to start
+        // are skipped and reported to clients; startup fails only if no
+        // provider offers any model.
         let providers_config = models::load_providers_config(&config::providers_config_path()?)?;
-        let (providers, provider_processes) =
-            models::spawn_configured_providers(&providers_config).await?;
-        Self::with_providers(
+        let models::SpawnedProviders {
+            providers,
+            processes,
+            failures,
+        } = models::spawn_configured_providers(&providers_config).await;
+        Self::with_provider_failures(
             SessionManagerConfig {
                 state_dir,
                 callback_url,
@@ -129,7 +134,8 @@ impl SessionManager {
                 id_source: Arc::new(crate::ids::UuidIdSource),
             },
             providers,
-            provider_processes,
+            processes,
+            failures,
         )
         .await
     }
@@ -144,13 +150,25 @@ impl SessionManager {
         providers: Vec<(String, Arc<dyn infinity_provider_protocol::ModelProvider>)>,
         provider_processes: Vec<tokio::process::Child>,
     ) -> Result<Self, BoxError> {
+        Self::with_provider_failures(config, providers, provider_processes, Vec::new()).await
+    }
+
+    /// Like [`Self::with_providers`], additionally recording providers that
+    /// already failed to start. These are surfaced to clients via
+    /// [`ModelCatalog::failed_providers`].
+    pub async fn with_provider_failures(
+        config: SessionManagerConfig,
+        providers: Vec<(String, Arc<dyn infinity_provider_protocol::ModelProvider>)>,
+        provider_processes: Vec<tokio::process::Child>,
+        provider_failures: Vec<infinity_protocol::ProviderFailure>,
+    ) -> Result<Self, BoxError> {
         let SessionManagerConfig {
             state_dir,
             callback_url,
             user_rap_config,
             id_source,
         } = config;
-        let catalog = Arc::new(ModelCatalog::new(providers).await?);
+        let catalog = Arc::new(ModelCatalog::new(providers, provider_failures).await?);
 
         std::fs::create_dir_all(&state_dir).ok();
         let sessions_path = state_dir.join("sessions.json");

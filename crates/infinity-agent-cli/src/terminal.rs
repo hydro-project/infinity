@@ -955,7 +955,18 @@ where
                                                             .find(|r| &r.name == remote_name)
                                                             .map(|r| &r.status);
                                                         let unavailable = match status {
-                                                            Some(RemoteStatus::Connected { available_models }) => {
+                                                            Some(RemoteStatus::Connected { available_models, failed_providers }) => {
+                                                                for failure in failed_providers {
+                                                                    viewport.print_line_above(Line::from(vec![
+                                                                        Span::styled(
+                                                                            format!(
+                                                                                "✦ Provider '{}' on remote '{remote_name}' is unavailable: {}",
+                                                                                failure.provider_id, failure.error
+                                                                            ),
+                                                                            Style::default().fg(Color::Yellow),
+                                                                        ),
+                                                                    ]))?;
+                                                                }
                                                                 Ok(available_models.clone())
                                                             }
                                                             Some(RemoteStatus::Connecting) => Err("still connecting".to_owned()),
