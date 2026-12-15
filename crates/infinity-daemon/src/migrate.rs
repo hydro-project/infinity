@@ -106,7 +106,9 @@ async fn run_migration(
     // Serialize session data from source
     let session_data = if source_is_local {
         let mgr = session_manager.lock().await;
-        mgr.conversation_store().serialize_session(&real_session_id)
+        mgr.conversation_store()
+            .serialize_session(&real_session_id)
+            .map_err(|e| format!("failed to serialize session: {e}"))?
     } else {
         let rd = {
             let mgr = session_manager.lock().await;
@@ -239,7 +241,10 @@ pub async fn handle_emigrate(
     }
 
     let mgr = session_manager.lock().await;
-    Ok(mgr.conversation_store().serialize_session(session_id))
+    Ok(mgr
+        .conversation_store()
+        .serialize_session(session_id)
+        .map_err(|e| format!("failed to serialize session: {e}"))?)
 }
 
 pub enum LocalOrRemoteSpawned {

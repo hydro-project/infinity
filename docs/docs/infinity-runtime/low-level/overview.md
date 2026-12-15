@@ -28,8 +28,8 @@ The last two are the production applications of the core. If you are writing you
 ## The Platform Traits
 Porting the runtime to a new platform means implementing four traits, which are defined in `infinity_agent_core::traits` and `rap_client::http`. Everything else (turn management, yielding, threading, subscriptions, compaction, and deduplication) comes with the core:
 
-- **`ConversationStore`** holds per-thread history, the thread hierarchy, and compaction summaries. Lambda backs it with Aurora DSQL; the daemon uses in-memory state persisted to JSON files.
-- **`StateStore`** holds processed IDs, metadata, active subscriptions, and pending user choices. Lambda uses DynamoDB; the daemon uses the same in-memory JSON-file store.
+- **`ConversationStore`** holds per-thread history, the thread hierarchy, and compaction summaries. Inputs are stored with the dedup ID they arrived under, so the store also answers whether an input was already processed. Lambda backs it with Aurora DSQL; the daemon uses in-memory state persisted to an append-only log per thread.
+- **`StateStore`** holds metadata, active subscriptions, and pending user choices. Lambda uses DynamoDB; the daemon uses in-memory state persisted to JSON files.
 - **`InputSender`** delivers messages to the input queue: an SQS FIFO queue on Lambda, `mpsc` channels in the daemon.
 - **`HttpClient`** performs the POSTs and GETs to tool servers: SigV4-signed reqwest on Lambda, plain reqwest in the daemon.
 
