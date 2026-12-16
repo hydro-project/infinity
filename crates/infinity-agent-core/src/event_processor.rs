@@ -1789,10 +1789,25 @@ where
                     }
                 };
 
-                // Skip incomplete reasoning chunks
+                // Skip reasoning blocks that cannot be replayed to the
+                // provider (only unsigned text or summaries). Signed text,
+                // encrypted (e.g. OpenAI-style models) and redacted (Anthropic
+                // `redacted_thinking`) payloads are kept so the model keeps
+                // its chain of thought on the next request.
                 if let StreamChunk::Reasoning(ref r) = chunk
-                    && r.first_signature().is_none() { continue; }
+                    && !r.is_replayable() { continue; }
 
+                // Note on ordering: a reasoning block is only kept if it is
+                // streamed *before* the turn's first tool call — anything
+                // after it is dropped below. Providers whose upstream sends
+                // reasoning after the tool-use events must hold back the tool
+                // call until the end of the stream so the reasoning precedes
+                // it. Keeping post-tool-call reasoning here is not done: the
+                // tool call is flushed and (for sync tools) executed as soon
+                // as it arrives, so later reasoning could only be committed
+                // after the call and would break the tool-result match
+                // described below.
+                //
                 // After the turn's first tool call, the model may keep
                 // streaming: Bedrock emits *concurrent* tool calls in one
                 // assistant message (each closed content block yields
@@ -4198,6 +4213,177 @@ mod tests {
                 ));
             })
             .await;
+    }
+
+    /// Stream `reasoning` followed by a sync tool call in round 1, then a final
+    /// text in round 2. Returns the committed history after the run and the
+    /// round-2 request's `chat_history`.
+    async fn run_reasoning_before_sync_tool_call(
+        reasoning: infinity_provider_protocol::message::Reasoning,
+    ) -> (Vec<InfinityMessage>, Vec<Message>) {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let (provider, mut ctrl) = mock_provider();
+                let convo_store = InMemoryConversationStore::new();
+                let hm = std::rc::Rc::new(
+                    make_history(
+                        &convo_store,
+                        vec![Message::User {
+                            content: vec![UserContent::text("echo something")],
+                        }],
+                    )
+                    .await,
+                );
+
+                let mut tool_names = HashSet::new();
+                tool_names.insert("echo_sync".to_owned());
+                let tool_defs = vec![ToolDefinition {
+                    name: "echo_sync".into(),
+                    description: "echoes".into(),
+                    parameters: serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}}),
+                }];
+                let mut tool_registry: HashMap<String, &dyn Tool<StubSender>> = HashMap::new();
+                tool_registry.insert("echo_sync".into(), &ECHO_TOOL);
+                let ctx = tool_context();
+                let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+
+                let hm_task = hm.clone();
+                let handle = tokio::task::spawn_local(async move {
+                    let stream = run_completion(
+                        &provider,
+                        "mock",
+                        false,
+                        &hm_task,
+                        &tool_names,
+                        &tool_defs,
+                        &tool_registry,
+                        &ctx,
+                        None,
+                        cancel_rx,
+                    );
+                    tokio::pin!(stream);
+                    while let Some(ev) = stream.next().await {
+                        ev.expect("receive stream event");
+                    }
+                });
+
+                // Round 1: the reasoning block arrives before the tool call.
+                let _req = ctrl.next_request().await;
+                ctrl.send_chunk(StreamChunk::Reasoning(reasoning));
+                ctrl.send_tool_call("tc-1", "echo_sync", serde_json::json!({"text": "hi"}));
+                ctrl.finish();
+
+                // Round 2: capture the replayed history, then finish.
+                let req2 = ctrl.next_request().await;
+                ctrl.send_text("done");
+                ctrl.finish();
+
+                handle.await.expect("await task handle");
+                let history = hm.history.borrow().clone();
+                (history, req2.chat_history.into_iter().collect())
+            })
+            .await
+    }
+
+    fn history_has_reasoning(
+        history: &[InfinityMessage],
+        expected: &infinity_provider_protocol::message::Reasoning,
+    ) -> bool {
+        history.iter().any(|m| {
+            matches!(
+                m,
+                InfinityMessage::Assistant {
+                    content: AssistantContent::Reasoning(r),
+                } if r == expected
+            )
+        })
+    }
+
+    fn chat_history_has_reasoning(
+        chat_history: &[Message],
+        expected: &infinity_provider_protocol::message::Reasoning,
+    ) -> bool {
+        chat_history.iter().any(|m| {
+            matches!(m, Message::Assistant { content }
+                if content.iter().any(|c| matches!(c, AssistantContent::Reasoning(r) if r == expected)))
+        })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn encrypted_reasoning_before_tool_call_is_kept_and_replayed() {
+        // OpenAI-style models return reasoning as an opaque
+        // encrypted blob with no signed text. It must be committed and sent
+        // back on the next request.
+        let reasoning = infinity_provider_protocol::message::Reasoning {
+            id: Some("rs-1".to_owned()),
+            content: vec![
+                infinity_provider_protocol::message::ReasoningContent::Encrypted(
+                    "opaque-blob".to_owned(),
+                ),
+            ],
+        };
+        let (history, chat_history) = run_reasoning_before_sync_tool_call(reasoning.clone()).await;
+        assert!(
+            history_has_reasoning(&history, &reasoning),
+            "encrypted reasoning must be committed to history, got: {history:?}"
+        );
+        assert!(
+            chat_history_has_reasoning(&chat_history, &reasoning),
+            "encrypted reasoning must be replayed in the next request, got: {chat_history:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn redacted_reasoning_before_tool_call_is_kept_and_replayed() {
+        // Anthropic `redacted_thinking` carries no signed text either.
+        let reasoning = infinity_provider_protocol::message::Reasoning {
+            id: None,
+            content: vec![
+                infinity_provider_protocol::message::ReasoningContent::Redacted {
+                    data: "redacted-payload".to_owned(),
+                },
+            ],
+        };
+        let (history, chat_history) = run_reasoning_before_sync_tool_call(reasoning.clone()).await;
+        assert!(
+            history_has_reasoning(&history, &reasoning),
+            "redacted reasoning must be committed to history, got: {history:?}"
+        );
+        assert!(
+            chat_history_has_reasoning(&chat_history, &reasoning),
+            "redacted reasoning must be replayed in the next request, got: {chat_history:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unsigned_text_reasoning_before_tool_call_is_skipped() {
+        // Unsigned text cannot be verified by the provider on replay, so it is
+        // still dropped.
+        let reasoning =
+            infinity_provider_protocol::message::Reasoning::new_with_signature("unsigned", None);
+        let (history, chat_history) = run_reasoning_before_sync_tool_call(reasoning).await;
+        assert!(
+            !history.iter().any(|m| matches!(
+                m,
+                InfinityMessage::Assistant {
+                    content: AssistantContent::Reasoning(_),
+                }
+            )),
+            "unsigned reasoning must not be committed, got: {history:?}"
+        );
+        assert!(
+            !chat_history
+                .iter()
+                .any(|m| matches!(m, Message::Assistant { content }
+                if content.iter().any(|c| matches!(c, AssistantContent::Reasoning(_))))),
+            "unsigned reasoning must not be replayed, got: {chat_history:?}"
+        );
+        // The tool round itself still completed normally.
+        assert!(history.iter().any(|m| matches!(
+            m,
+            InfinityMessage::ToolCall { call, .. } if call.id == "tc-1"
+        )));
     }
 
     #[tokio::test(flavor = "current_thread")]

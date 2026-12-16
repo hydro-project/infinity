@@ -193,6 +193,21 @@ impl Reasoning {
         })
     }
 
+    /// Whether this block carries content that can be sent back to the
+    /// provider in a later request so the model keeps its chain of thought:
+    /// signed [`ReasoningContent::Text`], an [`ReasoningContent::Encrypted`]
+    /// payload, or a [`ReasoningContent::Redacted`] payload.
+    ///
+    /// Blocks made only of unsigned text or [`ReasoningContent::Summary`]
+    /// cannot be verified by the provider on replay and are not replayable.
+    pub fn is_replayable(&self) -> bool {
+        self.content.iter().any(|content| match content {
+            ReasoningContent::Text { signature, .. } => signature.is_some(),
+            ReasoningContent::Encrypted(_) | ReasoningContent::Redacted { .. } => true,
+            ReasoningContent::Summary(_) => false,
+        })
+    }
+
     /// Render reasoning as displayable text by joining text-like blocks with
     /// newlines.
     pub fn display_text(&self) -> String {
@@ -375,6 +390,41 @@ mod tests {
             &ReasoningContent::Summary("s".to_owned()),
             r#"{"type":"summary","content":"s"}"#,
         );
+    }
+
+    #[test]
+    fn reasoning_is_replayable() {
+        let reasoning = |content: Vec<ReasoningContent>| Reasoning { id: None, content };
+        let unsigned = || ReasoningContent::Text {
+            text: "t".to_owned(),
+            signature: None,
+        };
+        let summary = || ReasoningContent::Summary("s".to_owned());
+
+        // Replayable: signed text, encrypted, or redacted payloads.
+        assert!(Reasoning::new_with_signature("t", Some("sig".to_owned())).is_replayable());
+        assert!(reasoning(vec![ReasoningContent::Encrypted("blob".to_owned())]).is_replayable());
+        assert!(
+            reasoning(vec![ReasoningContent::Redacted {
+                data: "r".to_owned()
+            }])
+            .is_replayable()
+        );
+        // A replayable payload mixed with non-replayable content still counts.
+        assert!(
+            reasoning(vec![
+                summary(),
+                unsigned(),
+                ReasoningContent::Encrypted("blob".to_owned()),
+            ])
+            .is_replayable()
+        );
+
+        // Not replayable: empty, unsigned text, or summaries only.
+        assert!(!reasoning(vec![]).is_replayable());
+        assert!(!Reasoning::new_with_signature("t", None).is_replayable());
+        assert!(!reasoning(vec![summary()]).is_replayable());
+        assert!(!reasoning(vec![unsigned(), summary()]).is_replayable());
     }
 
     #[test]
