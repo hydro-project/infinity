@@ -259,6 +259,15 @@ pub async fn handle_client(stream: UnixStream, session_manager: SharedSessionMan
                 }
             }
             _ = &mut handler => {
+                // The handler closed the connection; flush what it sent last
+                // (e.g. the error explaining why) before the socket drops.
+                while let Ok(msg) = daemon_msg_rx.try_recv() {
+                    let bytes = Bytes::from(serde_json::to_vec(&msg).expect("bug: failed to serialize DaemonMessage"));
+                    if let Err(e) = framed.send(bytes).await {
+                        tracing::error!("Failed to send daemon message to client: {e}");
+                        break;
+                    }
+                }
                 return;
             }
             frame = framed.next() => {
@@ -350,6 +359,8 @@ pub async fn handle_client_channels(
                 }
             } => {
                 let Some(msg) = msg else {
+                    // Close the client connection so it reconnects and re-attaches
+                    // to the session once the remote is available again.
                     let rn = active_remote_name.as_ref().map(|r| r.as_str()).unwrap_or("unknown");
                     let _ = daemon_tx.send(DaemonMessage::Error { thread_id: None, text: format!("Remote '{rn}' connection closed") });
                     break;
@@ -466,10 +477,15 @@ pub async fn handle_client_channels(
                                         attached_session_id = Some(real_session_id);
                                     }
                                     Err(e) => {
+                                        // Close the client connection so it reconnects and
+                                        // retries Connect once the remote is reported as
+                                        // connected again (failing to reach the remote marks
+                                        // it disconnected and triggers its reconnect).
                                         let _ = daemon_tx.send(DaemonMessage::Error {
                                             thread_id: Some(root_thread_id),
                                             text: format!("failed to connect to remote: {e}"),
                                         });
+                                        break;
                                     }
                                 }
                             } else {

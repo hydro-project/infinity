@@ -407,6 +407,55 @@ pub async fn run_headless(message: String) -> Result<(), BoxError> {
     Ok(())
 }
 
+/// Paces reconnecting after the daemon closes an established connection: the
+/// first reconnect is immediate, but if the daemon keeps closing connections
+/// before a session reaches `Connected` (e.g. a remote session whose channel
+/// closes right after Connect), back off exponentially instead of spinning.
+#[derive(Default)]
+pub struct ReconnectBackoff {
+    closes_without_connected: u32,
+}
+
+impl ReconnectBackoff {
+    const MIN: std::time::Duration = std::time::Duration::from_millis(250);
+    const MAX: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Note a message from the daemon; `Connected` resets the backoff.
+    pub fn observe(&mut self, msg: &DaemonMessage) {
+        if matches!(msg, DaemonMessage::Connected { .. }) {
+            self.closes_without_connected = 0;
+        }
+    }
+
+    /// The delay before reconnecting after the connection was closed.
+    pub fn next_delay(&mut self) -> std::time::Duration {
+        let delay = match self.closes_without_connected {
+            0 => std::time::Duration::ZERO,
+            n => Self::MIN
+                .saturating_mul(1 << (n - 1).min(16))
+                .min(Self::MAX),
+        };
+        self.closes_without_connected = self.closes_without_connected.saturating_add(1);
+        delay
+    }
+}
+
+/// Re-establish the daemon connection after it was closed, (re)launching the
+/// daemon if needed. Returns `None` (after logging) if that fails, so the
+/// caller can shut the client down.
+async fn reconnect_to_daemon(
+    delay: std::time::Duration,
+) -> Option<Framed<UnixStream, LengthDelimitedCodec>> {
+    tokio::time::sleep(delay).await;
+    match ensure_daemon_running().await {
+        Ok(stream) => Some(Framed::new(stream, length_delimited_codec())),
+        Err(e) => {
+            tracing::error!("failed to reconnect to daemon: {e}");
+            None
+        }
+    }
+}
+
 /// Connect to the daemon over a unix socket (serialized framing).
 pub async fn run_with_daemon(
     initial_message: Option<String>,
@@ -414,6 +463,7 @@ pub async fn run_with_daemon(
 ) -> Result<(), BoxError> {
     let stream = ensure_daemon_running().await?;
     let mut framed = Framed::new(stream, length_delimited_codec());
+    let mut backoff = ReconnectBackoff::default();
 
     let (to_daemon_tx, mut to_daemon_rx) = mpsc::unbounded_channel::<ClientMessage>();
     let (from_daemon_tx, from_daemon_rx) = mpsc::unbounded_channel::<DaemonMessage>();
@@ -460,23 +510,78 @@ pub async fn run_with_daemon(
                 match frame {
                     Some(Ok(bytes)) => {
                         let msg = serde_json::from_slice::<DaemonMessage>(&bytes).expect("bug: failed to deserialize daemon message");
+                        backoff.observe(&msg);
                         let _ = from_daemon_tx.send(msg);
                     }
-                    Some(Err(e)) => {
-                        tracing::error!("error reading from daemon socket: {e}");
-                        drop(from_daemon_tx);
-                        return client_fut.await;
-                    }
-                    None => {
-                        // Daemon closed the socket — drop from_daemon_tx so
-                        // run_client sees the channel close.
-                        tracing::error!("Daemon closed the connection unexpectedly");
-                        drop(from_daemon_tx);
-                        return client_fut.await;
+                    closed => {
+                        // The daemon closes the connection when it loses (or
+                        // can't reach) a remote session; reconnect (right away
+                        // unless it keeps happening). run_client re-attaches
+                        // when it sees the new Welcome.
+                        match closed {
+                            Some(Err(e)) => tracing::error!("error reading from daemon socket: {e}"),
+                            _ => tracing::warn!("Daemon closed the connection, reconnecting"),
+                        }
+                        // Keep the UI running while waiting to reconnect.
+                        let reconnect = reconnect_to_daemon(backoff.next_delay());
+                        let new_framed = tokio::select! {
+                            new_framed = reconnect => new_framed,
+                            client_res = &mut client_fut => return client_res,
+                        };
+                        let Some(new_framed) = new_framed else {
+                            drop(from_daemon_tx);
+                            return client_fut.await;
+                        };
+                        framed = new_framed;
                     }
                 }
             }
         }
+    }
+}
+
+/// Tracks the session the client wants to be attached to, so it can re-attach
+/// after the daemon connection is re-established. The daemon closes the
+/// connection when it loses (or can't reach) a remote session; re-attaching is
+/// deferred until that remote is reported connected again.
+struct Reconnect {
+    /// The session to (re-)attach to; `None` after an explicit detach.
+    target: Option<ThreadRef>,
+    /// A Connect to `target` is deferred until its remote is connected.
+    awaiting_remote: bool,
+    /// Latest remote statuses from the daemon.
+    remotes: Vec<infinity_protocol::RemoteInfo>,
+}
+
+impl Reconnect {
+    /// Whether the session's host (local, or its remote) can accept a Connect.
+    fn host_ready(&self, session: &ThreadRef) -> bool {
+        let Some(remote) = &session.remote else {
+            return true;
+        };
+        self.remotes.iter().any(|r| {
+            &r.name == remote
+                && matches!(r.status, infinity_protocol::RemoteStatus::Connected { .. })
+        })
+    }
+
+    /// Connect to `target`, or defer until its remote is connected.
+    fn connect(&mut self, target: ThreadRef, to_daemon: &mpsc::UnboundedSender<ClientMessage>) {
+        self.awaiting_remote = !self.host_ready(&target);
+        if !self.awaiting_remote {
+            let _ = to_daemon.send(ClientMessage::Connect {
+                root_thread_id: target.clone(),
+                thread_id: None,
+                keeps_session_alive: true,
+            });
+        }
+        self.target = Some(target);
+    }
+
+    /// Forget the target (explicit detach / shutdown / archive).
+    fn clear(&mut self) {
+        self.target = None;
+        self.awaiting_remote = false;
     }
 }
 
@@ -582,6 +687,12 @@ where
         ));
     }
 
+    let mut reconnect = Reconnect {
+        target: None,
+        awaiting_remote: false,
+        remotes: remotes.clone(),
+    };
+
     // If --session was provided, connect to it immediately (supports prefix matching).
     if let Some(ref session_id) = session {
         let matches: Vec<(&ThreadRef, String)> = sessions
@@ -604,11 +715,7 @@ where
                 .into());
             }
         };
-        to_daemon.send(ClientMessage::Connect {
-            root_thread_id: resolved,
-            thread_id: None,
-            keeps_session_alive: true,
-        })?;
+        reconnect.connect(resolved, &to_daemon);
     }
 
     let mut terminal_handle = tokio::task::spawn_local(crate::terminal::run(
@@ -664,8 +771,21 @@ where
                         break;
                     };
                     match msg {
+                        DaemonMessage::Welcome { sessions, remotes, .. } => {
+                            // The connection to the daemon was re-established
+                            // (e.g. the daemon closed it after losing a remote
+                            // session): refresh state and re-attach.
+                            let _ = sessions_updated_tx.send(sessions);
+                            let _ = remotes_updated_tx.send(remotes.clone());
+                            reconnect.remotes = remotes;
+                            if let Some(target) = reconnect.target.clone() {
+                                reconnect.connect(target, &to_daemon);
+                            }
+                        }
                         DaemonMessage::Connected { root_thread_id, title, total_tokens_used, model_name, context_window, provider_id, .. } => {
                             active_session = Some(root_thread_id.clone());
+                            reconnect.target = Some(root_thread_id.clone());
+                            reconnect.awaiting_remote = false;
                             let _ = session_tx.send(SessionChanged { session_id: root_thread_id, title, total_tokens_used, model_name, context_window, provider_id });
                             for text in pending_input.drain(..) {
                                 let sid = active_session.as_ref().expect("bug: active_session should be set after Connected").clone();
@@ -702,7 +822,14 @@ where
                             let _ = sessions_updated_tx.send(sessions);
                         }
                         DaemonMessage::RemotesUpdated { remotes } => {
-                            let _ = remotes_updated_tx.send(remotes);
+                            let _ = remotes_updated_tx.send(remotes.clone());
+                            reconnect.remotes = remotes;
+                            if reconnect.awaiting_remote
+                                && let Some(target) = reconnect.target.clone()
+                                && reconnect.host_ready(&target)
+                            {
+                                reconnect.connect(target, &to_daemon);
+                            }
                         }
                         DaemonMessage::DisconnectNotIdle => {
                             if pending_soft_detach {
@@ -714,6 +841,7 @@ where
                             if pending_soft_detach {
                                 pending_soft_detach = false;
                                 active_session = None;
+                                reconnect.clear();
                                 let _ = detach_result_tx.send(DetachResult::Idle);
                             }
                         }
@@ -742,6 +870,7 @@ where
                             let _ = to_daemon.send(ClientMessage::Disconnect);
                         }
                     }
+                    reconnect.clear();
 
                     if shut_down_old && maybe_target.is_none() {
                         // When stopping (shut_down_old=true) with no target, keep active_session
@@ -751,7 +880,7 @@ where
                     }
 
                     if let Some(target) = maybe_target {
-                        let _ = to_daemon.send(ClientMessage::Connect { root_thread_id: target, thread_id: None, keeps_session_alive: true });
+                        reconnect.connect(target, &to_daemon);
                     } // if none, will be created on next user input
                 }
 
@@ -784,6 +913,7 @@ where
                         } else if text == "__archive__" {
                             let _ = to_daemon.send(ClientMessage::ArchiveSession { root_thread_id: sid.clone() });
                             active_session = None;
+                            reconnect.clear();
                         } else {
                             let _ = to_daemon.send(ClientMessage::UserInput { thread_id: sid.clone(), text });
                         }
