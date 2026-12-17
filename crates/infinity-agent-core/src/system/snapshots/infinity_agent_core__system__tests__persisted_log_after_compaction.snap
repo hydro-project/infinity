@@ -1,0 +1,91 @@
+---
+source: crates/infinity-agent-core/src/system/tests.rs
+expression: "serde_json::json!({ \"messages\": messages, \"compactions\": compactions })"
+---
+{
+  "compactions": [
+    {
+      "summary": "summary of the work so far",
+      "system_prompt": "[system prompt]",
+      "up_to_order": 3
+    }
+  ],
+  "messages": [
+    {
+      "kind": "system_prompt",
+      "text": "[system prompt]"
+    },
+    {
+      "content": {
+        "text": "do something",
+        "type": "text"
+      },
+      "kind": "user"
+    },
+    {
+      "content": {
+        "content": [
+          {
+            "content": {
+              "signature": "sig-before",
+              "text": "thinking before compaction"
+            },
+            "type": "text"
+          }
+        ],
+        "id": null
+      },
+      "context_watermark": "uncompacted",
+      "kind": "assistant"
+    },
+    {
+      "call": {
+        "function": {
+          "arguments": {},
+          "name": "async_tool"
+        },
+        "id": "tc-1"
+      },
+      "kind": "tool_call"
+    },
+    {
+      "kind": "tool_result",
+      "result": {
+        "content": [
+          {
+            "text": "tool execution result",
+            "type": "text"
+          }
+        ],
+        "id": "tc-1"
+      }
+    },
+    {
+      "content": {
+        "content": [
+          {
+            "content": {
+              "signature": "sig-after",
+              "text": "thinking after compaction"
+            },
+            "type": "text"
+          }
+        ],
+        "id": null
+      },
+      "context_watermark": {
+        "compacted": {
+          "thread_id": "t1",
+          "up_to": 3
+        }
+      },
+      "kind": "assistant"
+    },
+    {
+      "content": {
+        "text": "done"
+      },
+      "kind": "assistant"
+    }
+  ]
+}

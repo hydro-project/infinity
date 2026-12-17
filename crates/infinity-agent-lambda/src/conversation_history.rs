@@ -7,6 +7,7 @@ use aws_sdk_dsql::{
 use aws_types::region::Region;
 use infinity_agent_core::ThreadId;
 use infinity_agent_core::message::InfinityMessage;
+use infinity_agent_core::stores::CompactionSummary;
 use infinity_agent_core::traits::{ConversationStore, SpawnContext};
 use infinity_provider_protocol::message::Message;
 use lambda_runtime::Error;
@@ -183,6 +184,14 @@ impl DsqlConversationStore {
                 e
             ))
         })?;
+
+        // Migration: the system prompt snapshot recorded with a compaction.
+        sqlx::query(
+            r#"ALTER TABLE compaction_summaries ADD COLUMN IF NOT EXISTS system_prompt TEXT"#,
+        )
+        .execute(&pool)
+        .await
+        .map_err(|e| Error::from(format!("Failed to add system_prompt column: {}", e)))?;
 
         Ok(Self { pool })
     }
@@ -485,15 +494,18 @@ impl ConversationStore for DsqlConversationStore {
         thread_id: &ThreadId<str>,
         summary: &str,
         up_to_order: i64,
+        system_prompt: Option<&str>,
     ) -> Result<(), DsqlError> {
+        // One row carries the summary and its prompt snapshot.
         sqlx::query(
-            r#"INSERT INTO compaction_summaries (thread_id, up_to_order, summary)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (thread_id, up_to_order) DO UPDATE SET summary = $3"#,
+            r#"INSERT INTO compaction_summaries (thread_id, up_to_order, summary, system_prompt)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (thread_id, up_to_order) DO UPDATE SET summary = $3, system_prompt = $4"#,
         )
         .bind(thread_id.as_str())
         .bind(up_to_order)
         .bind(summary)
+        .bind(system_prompt)
         .execute(&self.pool)
         .await
         .map_err(|e| DsqlError(format!("Failed to save compaction summary: {}", e)))?;
@@ -504,11 +516,11 @@ impl ConversationStore for DsqlConversationStore {
         &self,
         thread_id: &ThreadId<str>,
         up_to_order: Option<i64>,
-    ) -> Result<Option<(String, i64)>, DsqlError> {
+    ) -> Result<Option<CompactionSummary>, DsqlError> {
         let row = match up_to_order {
             Some(n) => {
                 sqlx::query(
-                    r#"SELECT summary, up_to_order FROM compaction_summaries
+                    r#"SELECT summary, up_to_order, system_prompt FROM compaction_summaries
                     WHERE thread_id = $1 AND up_to_order <= $2
                     ORDER BY up_to_order DESC LIMIT 1"#,
                 )
@@ -519,7 +531,7 @@ impl ConversationStore for DsqlConversationStore {
             }
             None => {
                 sqlx::query(
-                    r#"SELECT summary, up_to_order FROM compaction_summaries
+                    r#"SELECT summary, up_to_order, system_prompt FROM compaction_summaries
                     WHERE thread_id = $1 ORDER BY up_to_order DESC LIMIT 1"#,
                 )
                 .bind(thread_id.as_str())
@@ -529,10 +541,10 @@ impl ConversationStore for DsqlConversationStore {
         }
         .map_err(|e| DsqlError(format!("Failed to load compaction summary: {}", e)))?;
 
-        Ok(row.map(|r| {
-            let summary: String = r.get("summary");
-            let up_to_order: i64 = r.get("up_to_order");
-            (summary, up_to_order)
+        Ok(row.map(|r| CompactionSummary {
+            summary: r.get("summary"),
+            up_to_order: r.get("up_to_order"),
+            system_prompt: r.get("system_prompt"),
         }))
     }
 

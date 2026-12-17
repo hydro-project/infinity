@@ -61,13 +61,18 @@ pub enum TaggedSyntheticKind {
     ThreadReport {
         tool_call_id: ToolCallId,
         child_thread_id: ThreadId,
+        /// Sent by `close_thread`: the content is the child's raw final
+        /// report (or empty), which the parent interprets — applying it as
+        /// a compaction for a compaction thread, otherwise wording it for its
+        /// history. `false` for `report_to_parent` reports (and close reports
+        /// queued before this flag existed), which arrive already worded.
+        #[serde(default)]
+        closed: bool,
     },
     #[serde(rename = "parent_message")]
     ParentMessage { tool_call_id: ToolCallId },
     #[serde(rename = "compaction")]
     Compaction,
-    #[serde(rename = "compaction_complete")]
-    CompactionComplete,
     /// Interrupt marker: folded into history as [`InfinityMessage::Interrupt`]
     /// at the point the thread's in-flight work was interrupted.
     #[serde(rename = "interrupt")]
@@ -87,9 +92,6 @@ impl SyntheticKind {
                 tool_call_id
             }
             SyntheticKind::Tagged(TaggedSyntheticKind::Compaction) => ToolCallId::from_ref(""),
-            SyntheticKind::Tagged(TaggedSyntheticKind::CompactionComplete) => {
-                ToolCallId::from_ref("")
-            }
             SyntheticKind::Tagged(TaggedSyntheticKind::Interrupt) => ToolCallId::from_ref(""),
             SyntheticKind::SubscriptionEvent(id) => id,
         }
@@ -111,13 +113,6 @@ impl SyntheticKind {
 
     pub fn is_compaction(&self) -> bool {
         matches!(self, SyntheticKind::Tagged(TaggedSyntheticKind::Compaction))
-    }
-
-    pub fn is_compaction_complete(&self) -> bool {
-        matches!(
-            self,
-            SyntheticKind::Tagged(TaggedSyntheticKind::CompactionComplete)
-        )
     }
 
     /// Whether this is an interrupt marker.
@@ -208,7 +203,15 @@ pub enum InfinityMessage {
     User { content: UserContent },
     /// Assistant text or reasoning message.
     #[serde(rename = "assistant")]
-    Assistant { content: AssistantContent },
+    Assistant {
+        content: AssistantContent,
+        /// For reasoning: the [`ContextWatermark`] it was generated under; it
+        /// is only replayed under the same watermark (see
+        /// [`retain_bound_reasoning`]). `None` for text, and for reasoning
+        /// persisted before watermarks existed (never replayed).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_watermark: Option<ContextWatermark>,
+    },
     /// Assistant tool call with optional pretty-printed display string.
     #[serde(rename = "tool_call")]
     ToolCall {
@@ -245,10 +248,72 @@ pub enum InfinityMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         invocation: Option<Box<ToolCall>>,
     },
+    /// A system prompt. The first one in a view is the top-level system
+    /// prompt: recorded the first time a thread with none in its view calls
+    /// the model, then reused for every later request (and inherited by
+    /// child threads), so the prompt — which reasoning signatures are bound
+    /// to — stays frozen even when the configured prompt changes. Its
+    /// position is irrelevant.
+    ///
+    /// Later entries are reserved for mid-conversation system messages,
+    /// which would render in place; none are written yet, and they currently
+    /// render as nothing.
+    #[serde(rename = "system_prompt")]
+    SystemPrompt { text: String },
     /// The thread's in-flight work was interrupted here. The model-facing
     /// [`INTERRUPT_TOKEN`] is derived at render time by [`render_history`].
     #[serde(rename = "interrupt")]
     Interrupt,
+}
+
+/// Which compaction (if any) heads a thread's history view. Reasoning
+/// signatures are bound server-side to the exact conversation prefix they
+/// were created with, and compaction replaces that prefix with a summary —
+/// possibly an *ancestor's* summary, which changes when the ancestor compacts
+/// again. Each reasoning block records the watermark it was generated under
+/// and is only replayed while the view still has the same watermark.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextWatermark {
+    /// No compaction: the view starts at the start of the thread tree (or of
+    /// a fresh-context fork).
+    Uncompacted,
+    /// The view starts with `thread_id`'s compaction summary covering its
+    /// first `up_to` rows.
+    Compacted { thread_id: ThreadId, up_to: i64 },
+}
+
+/// Drop reasoning not generated under `watermark` (including reasoning
+/// persisted without one). Such blocks would be rejected by the provider
+/// ("bound to a different conversation"). Dropping them is consistent:
+/// every surviving block was generated in a request rendered by this same
+/// rule.
+pub fn retain_bound_reasoning<'a>(
+    history: impl IntoIterator<Item = &'a InfinityMessage>,
+    watermark: &'a ContextWatermark,
+) -> impl Iterator<Item = &'a InfinityMessage> {
+    history.into_iter().filter(move |msg| {
+        !matches!(
+            msg,
+            InfinityMessage::Assistant {
+                content: AssistantContent::Reasoning(_),
+                context_watermark,
+            } if context_watermark.as_ref() != Some(watermark)
+        )
+    })
+}
+
+/// The message identifying the thread tree, rendered at the start of every
+/// thread's model history. Thread IDs are deliberately *not* part of the
+/// system prompt: every thread in a tree must share one system prompt so the
+/// context (and the reasoning signatures bound to it) inherited by child
+/// threads stays valid. Children learn their own ID from their spawn message.
+pub fn thread_info_message(root_thread_id: &ThreadId<str>) -> Message {
+    Message::user(format!(
+        "[Thread info] The root thread ID of this conversation is `{root_thread_id}`. Unless a \
+         later message tells you that you are inside another thread, you are in the root \
+         thread: your current thread ID is `{root_thread_id}`."
+    ))
 }
 
 /// The token the model sees for an [`InfinityMessage::Interrupt`]. Older
@@ -289,6 +354,12 @@ pub fn render_history<'a>(history: impl IntoIterator<Item = &'a InfinityMessage>
     let mut messages = Vec::new();
     let mut interrupted = false;
     let mut prev: Option<&InfinityMessage> = None;
+    // System prompt records produce no messages and must not count as
+    // interrupting a preceding tool call. (Mid-conversation system messages
+    // would be rendered from the non-first entries here.)
+    let history = history
+        .into_iter()
+        .filter(|msg| !matches!(msg, InfinityMessage::SystemPrompt { .. }));
     for msg in history {
         if let Some(InfinityMessage::ToolCall { call, .. }) = prev.replace(msg)
             && !matches!(
@@ -344,6 +415,14 @@ fn interrupted_result(call: &ToolCall, reason: &str) -> ToolResult {
 }
 
 impl InfinityMessage {
+    /// A plain assistant text message.
+    pub fn assistant_text(text: impl Into<String>) -> Self {
+        Self::Assistant {
+            content: AssistantContent::text(text),
+            context_watermark: None,
+        }
+    }
+
     /// Reconstruct [`Message`]s for LLM calls.
     /// Most variants produce one message; `SubscriptionEvent` with an
     /// `invocation` produces two (tool call + tool result).
@@ -352,7 +431,7 @@ impl InfinityMessage {
             Self::User { content } => vec![Message::User {
                 content: vec![content],
             }],
-            Self::Assistant { content } => vec![Message::Assistant {
+            Self::Assistant { content, .. } => vec![Message::Assistant {
                 content: vec![content],
             }],
             Self::ToolCall { call, .. } => vec![Message::Assistant {
@@ -375,6 +454,7 @@ impl InfinityMessage {
                 });
                 msgs
             }
+            Self::SystemPrompt { .. } => vec![],
             Self::Interrupt => vec![Message::User {
                 content: vec![UserContent::text(INTERRUPT_TOKEN)],
             }],
@@ -412,7 +492,10 @@ impl InfinityMessage {
                         call,
                         display_as: None,
                     },
-                    other => Self::Assistant { content: other },
+                    other => Self::Assistant {
+                        content: other,
+                        context_watermark: None,
+                    },
                 }
             }
         }
@@ -440,6 +523,7 @@ mod tests {
     fn interrupt_without_following_text_renders_standalone() {
         let assistant = InfinityMessage::Assistant {
             content: AssistantContent::text("hi"),
+            context_watermark: None,
         };
         assert_eq!(
             render_history(&[user("go"), InfinityMessage::Interrupt]),
@@ -490,5 +574,80 @@ mod tests {
             ]),
             rendered([user("<interrupt>again")])
         );
+    }
+
+    fn reasoning(sig: &str, watermark: Option<ContextWatermark>) -> InfinityMessage {
+        InfinityMessage::Assistant {
+            content: AssistantContent::Reasoning(
+                infinity_provider_protocol::message::Reasoning::new_with_signature(
+                    "thinking",
+                    Some(sig.to_owned()),
+                ),
+            ),
+            context_watermark: watermark,
+        }
+    }
+
+    #[test]
+    fn only_reasoning_from_the_current_watermark_is_retained() {
+        let current = ContextWatermark::Compacted {
+            thread_id: "t1".into(),
+            up_to: 7,
+        };
+        let history = [
+            reasoning("legacy", None),
+            reasoning("stale", Some(ContextWatermark::Uncompacted)),
+            reasoning("bound", Some(current.clone())),
+            InfinityMessage::assistant_text("text is always kept"),
+        ];
+        let kept: Vec<_> = retain_bound_reasoning(&history, &current).collect();
+        assert_eq!(kept.len(), 2);
+        assert!(matches!(
+            kept[0],
+            InfinityMessage::Assistant {
+                content: AssistantContent::Reasoning(r),
+                ..
+            } if r.first_signature() == Some("bound")
+        ));
+    }
+
+    #[test]
+    fn assistant_without_watermark_deserializes() {
+        // Rows persisted before watermarks existed.
+        let msg: InfinityMessage = serde_json::from_str(
+            r#"{"kind":"assistant","content":{"id":null,"content":[{"type":"text","content":{"text":"t","signature":"s"}}]}}"#,
+        )
+        .expect("legacy assistant row must deserialize");
+        assert!(matches!(
+            msg,
+            InfinityMessage::Assistant {
+                context_watermark: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn watermark_round_trips() {
+        let msg = reasoning(
+            "s",
+            Some(ContextWatermark::Compacted {
+                thread_id: "t1".into(),
+                up_to: 3,
+            }),
+        );
+        let json = serde_json::to_string(&msg).expect("serialize");
+        assert!(
+            json.contains(r#""context_watermark":{"compacted":{"thread_id":"t1","up_to":3}}"#),
+            "{json}"
+        );
+        let back: InfinityMessage = serde_json::from_str(&json).expect("deserialize");
+        assert!(matches!(
+            back,
+            InfinityMessage::Assistant {
+                context_watermark: Some(ContextWatermark::Compacted { up_to: 3, .. }),
+                ..
+            }
+        ));
     }
 }

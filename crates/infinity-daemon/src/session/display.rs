@@ -158,7 +158,7 @@ pub(crate) fn history_message_to_daemon(
                 None
             }
         }
-        InfinityMessage::Assistant { content } => {
+        InfinityMessage::Assistant { content, .. } => {
             if let AssistantContent::Text(text) = content {
                 Some(DaemonMessage::TextChunk {
                     thread_id,
@@ -168,6 +168,6 @@ pub(crate) fn history_message_to_daemon(
                 None
             }
         }
-        InfinityMessage::Interrupt => None,
+        InfinityMessage::Interrupt | InfinityMessage::SystemPrompt { .. } => None,
     }
 }
