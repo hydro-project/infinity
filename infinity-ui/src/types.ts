@@ -64,6 +64,15 @@ export interface RemoteInfo {
   status: RemoteStatus;
 }
 
+/**
+ * The remote daemon hosting a thread, from its wire encoding
+ * (`"{remote}/{id}"`), or `null` for a thread on the local daemon.
+ */
+export function remoteOfThread(threadRef: string): string | null {
+  const slash = threadRef.indexOf("/");
+  return slash === -1 ? null : threadRef.slice(0, slash);
+}
+
 export type RemoteStatusKind = "connected" | "connecting" | "disconnected";
 
 export function remoteStatusKind(status: RemoteStatus): RemoteStatusKind {

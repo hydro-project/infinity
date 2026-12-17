@@ -65,7 +65,7 @@ insta = { workspace = true }
 [features]
 bundled-web = ["dep:include_dir"]
 # End-to-end tests of the bundled web UI driven through a real browser
-# (tests/web_e2e.rs). Requires npm (to build the web assets) and Playwright
+# (tests/web_e2e/). Requires npm (to build the web assets) and Playwright
 # browsers (`npx playwright@1.60.0 install chromium`).
 e2e-web = ["bundled-web", "dep:playwright-rs"]
 

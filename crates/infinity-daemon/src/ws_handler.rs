@@ -149,6 +149,18 @@ where
                 if ws_tx.send(Message::Text(json.into())).await.is_err() { break; }
             }
             _ = &mut handler => {
+                // The handler closed the connection; flush what it sent last
+                // (e.g. the error explaining why), then close the WebSocket so
+                // the client reconnects.
+                while let Ok(msg) = daemon_msg_rx.try_recv() {
+                    let json = serde_json::to_string(&msg).expect("bug: failed to serialize DaemonMessage");
+                    if ws_tx.send(Message::Text(json.into())).await.is_err() {
+                        return;
+                    }
+                }
+                if let Err(e) = ws_tx.close().await {
+                    tracing::debug!("Failed to close WebSocket: {e}");
+                }
                 return;
             }
             frame = ws_rx.next() => {

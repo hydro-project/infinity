@@ -256,6 +256,7 @@ async fn async_main(cli: Cli) -> Result<(), BoxError> {
                     remotes.push(infinity_daemon::remote::RemoteConfig {
                         name: name.clone().into(),
                         ssh_args: ssh_args.to_vec(),
+                        socket: None,
                     });
                     if let Some(parent) = path.parent() {
                         std::fs::create_dir_all(parent).ok();
@@ -291,6 +292,64 @@ async fn async_main(cli: Cli) -> Result<(), BoxError> {
     run_direct(cli.initial_message, cli.session, daemon_err).await
 }
 
+/// Run the daemon's client handler on in-memory channels, starting a fresh
+/// handler (a reconnect, with a new `Welcome`) whenever it closes the
+/// connection — as it does when it loses or can't reach a remote session.
+/// Returns once the client side hangs up.
+async fn run_in_memory_handler(
+    mut from_client: tokio::sync::mpsc::UnboundedReceiver<infinity_protocol::ClientMessage>,
+    to_client: tokio::sync::mpsc::UnboundedSender<infinity_protocol::DaemonMessage>,
+    mgr: infinity_daemon::session::SharedSessionManager,
+) {
+    let mut backoff = daemon_client::ReconnectBackoff::default();
+    loop {
+        let (handler_tx, handler_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (daemon_tx, mut daemon_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handler = infinity_daemon::client_handler::handle_client_channels(
+            handler_rx,
+            daemon_tx,
+            mgr.clone(),
+        );
+        tokio::pin!(handler);
+        loop {
+            tokio::select! {
+                msg = from_client.recv() => {
+                    let Some(msg) = msg else {
+                        drop(handler_tx);
+                        handler.await;
+                        return;
+                    };
+                    if handler_tx.send(msg).is_err() {
+                        tracing::error!("in-memory client handler dropped its receiver");
+                    }
+                }
+                msg = daemon_rx.recv() => {
+                    let Some(msg) = msg else { break };
+                    backoff.observe(&msg);
+                    if to_client.send(msg).is_err() {
+                        drop(handler_tx);
+                        handler.await;
+                        return;
+                    }
+                }
+                () = &mut handler => {
+                    // Flush what the handler sent last (e.g. the error
+                    // explaining why it closed), then reconnect.
+                    while let Ok(msg) = daemon_rx.try_recv() {
+                        backoff.observe(&msg);
+                        if to_client.send(msg).is_err() {
+                            return;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        tracing::warn!("in-memory client handler closed the connection, reconnecting");
+        tokio::time::sleep(backoff.next_delay()).await;
+    }
+}
+
 #[tracing::instrument]
 async fn run_direct(
     initial_message: Option<String>,
@@ -310,11 +369,7 @@ async fn run_direct(
 
     // Run the daemon's client handler on channels directly
     let (_, res) = tokio::join!(
-        infinity_daemon::client_handler::handle_client_channels(
-            to_daemon_rx,
-            from_daemon_tx,
-            mgr.clone(),
-        ),
+        run_in_memory_handler(to_daemon_rx, from_daemon_tx, mgr.clone()),
         daemon_client::run_in_memory(
             from_daemon_rx,
             to_daemon_tx,

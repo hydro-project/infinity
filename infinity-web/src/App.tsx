@@ -16,6 +16,8 @@ import {
   MonitorIcon,
   remoteModels,
   remoteFailedProviders,
+  remoteOfThread,
+  remoteStatusKind,
 } from "infinity-ui";
 import type {
   ClientMessage,
@@ -126,21 +128,63 @@ export function App() {
   const sidebarDragging = useRef(false);
   // Track whether we've received Connected for the current session
   const [sessionConnected, setSessionConnected] = useState(false);
-  /** Send a Connect message for the given session/thread. */
+  // The session/thread we want to be attached to; re-sent after the WebSocket
+  // reconnects. The daemon closes the socket when it loses (or can't reach) a
+  // remote session, so this is how a failed remote connection gets retried.
+  const connectTargetRef = useRef<{
+    sessionId: string;
+    threadId: string | null;
+  } | null>(null);
+  // Latest remote statuses, readable synchronously from message handlers.
+  const remotesRef = useRef<RemoteInfo[]>([]);
+  // Set when Connect is deferred until the target's remote is connected;
+  // `RemotesUpdated` then sends it.
+  const awaitingRemoteRef = useRef(false);
+
+  /** Whether the session's host (local, or its remote) can accept a Connect. */
+  const hostReady = useCallback((sessionId: string) => {
+    const remote = remoteOfThread(sessionId);
+    if (remote === null) return true;
+    const info = remotesRef.current.find((r) => r.name === remote);
+    return info !== undefined && remoteStatusKind(info.status) === "connected";
+  }, []);
+
+  /**
+   * Connect to the given session/thread. If it lives on a remote that is not
+   * connected, defer until `RemotesUpdated` reports it connected.
+   */
   const sendConnect = useCallback(
     (sessionId: string, threadId: string | null) => {
       setSessionConnected(false);
+      connectTargetRef.current = { sessionId, threadId };
+      if (!hostReady(sessionId)) {
+        awaitingRemoteRef.current = true;
+        return;
+      }
+      awaitingRemoteRef.current = false;
       sendRef.current({
         Connect: { root_thread_id: sessionId, thread_id: threadId },
       });
     },
-    [],
+    [hostReady],
   );
+
+  /** Forget the connect target (explicit disconnect / new session). */
+  const clearConnectTarget = useCallback(() => {
+    connectTargetRef.current = null;
+    awaitingRemoteRef.current = false;
+  }, []);
 
   /** Check if a message's thread_id matches the thread we're currently viewing. */
   const isForCurrentView = useCallback(
     (msgThreadId: string | null) => {
-      const viewing = viewThreadId ?? threadRef.current;
+      // While still connecting, the target session counts as the view, so
+      // e.g. a failed Connect's error is shown.
+      const viewing =
+        viewThreadId ??
+        threadRef.current ??
+        connectTargetRef.current?.sessionId ??
+        null;
       // null thread_id = root, root_thread_id = root
       return msgThreadId === null || msgThreadId === viewing;
     },
@@ -220,10 +264,13 @@ export function App() {
             setModelName(p.default_model_name);
             setProviderName(p.provider_name);
             setContextWindow(p.default_context_window);
-            setRemotes(p.remotes ?? []);
-            // Re-connect to the session we were viewing before the WS dropped
-            if (sessionRef.current) {
-              sendConnect(sessionRef.current, viewThreadId);
+            remotesRef.current = p.remotes ?? [];
+            setRemotes(remotesRef.current);
+            // Re-connect to the session we were viewing (or connecting to)
+            // before the WS dropped.
+            const target = connectTargetRef.current;
+            if (target) {
+              sendConnect(target.sessionId, target.threadId);
             }
             break;
           }
@@ -239,6 +286,15 @@ export function App() {
             }>(m);
             sessionRef.current = p.root_thread_id;
             threadRef.current = p.thread_id;
+            // Sessions attached without a Connect (CreateSession) become the
+            // reconnect target too.
+            if (connectTargetRef.current?.sessionId !== p.root_thread_id) {
+              connectTargetRef.current = {
+                sessionId: p.root_thread_id,
+                threadId: null,
+              };
+            }
+            awaitingRemoteRef.current = false;
             setModelName(p.model_name);
             setProviderName(p.provider_id);
             setContextWindow(p.context_window);
@@ -558,7 +614,16 @@ export function App() {
             break;
           case "RemotesUpdated": {
             const p = msgPayload<{ remotes: RemoteInfo[] }>(m);
+            remotesRef.current = p.remotes;
             setRemotes(p.remotes);
+            const target = connectTargetRef.current;
+            if (
+              awaitingRemoteRef.current &&
+              target &&
+              hostReady(target.sessionId)
+            ) {
+              sendConnect(target.sessionId, target.threadId);
+            }
             break;
           }
           case "MigrateStarted": {
@@ -572,6 +637,7 @@ export function App() {
             }>(m);
             if (sessionRef.current === p.root_thread_id) {
               sendRef.current("Disconnect");
+              clearConnectTarget();
               sessionRef.current = null;
               threadRef.current = null;
               threadStackRef.current = [];
@@ -606,6 +672,8 @@ export function App() {
       finishAssistant,
       isForCurrentView,
       sendConnect,
+      hostReady,
+      clearConnectTarget,
     ],
   );
 
@@ -684,8 +752,9 @@ export function App() {
     setActiveTab(null);
     setChatAsTab(false);
     streamingRef.current = false;
+    clearConnectTarget();
     setSessionConnected(false);
-  }, [send]);
+  }, [send, clearConnectTarget]);
 
   const handleNewSession = useCallback(() => {
     if (sessionRef.current) {
@@ -702,9 +771,10 @@ export function App() {
     setActiveTab(null);
     setChatAsTab(false);
     streamingRef.current = false;
+    clearConnectTarget();
     setSessionConnected(false);
     setNewSessionPickerOpen(true);
-  }, [send]);
+  }, [send, clearConnectTarget]);
 
   const handleNewSessionConfirm = useCallback(
     (destination: string | null, cwd: string) => {
