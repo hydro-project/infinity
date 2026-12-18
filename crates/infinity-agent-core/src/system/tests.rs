@@ -233,6 +233,58 @@ async fn user_text_interrupts_active_completion() {
         .await;
 }
 
+/// A redelivered user text (same dedup id as one already processed) arriving
+/// while a completion is streaming is dropped by dedup and must not cancel
+/// the completion or add an interrupt entry.
+#[tokio::test(flavor = "current_thread")]
+async fn redelivered_user_text_does_not_interrupt_active_completion() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (running, mut rx, mut ctrl, conv) = start_system(vec![], None);
+            let msg = || InputMessage::user_text(ThreadId::from_ref("t1").to_owned(), "hello");
+            running.send(msg(), "user-1").await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_text("partial...");
+            loop {
+                if let Evt::E(AgentEvent::TextChunk { .. }) = next_evt(&mut rx).await {
+                    break;
+                }
+            }
+            // Redelivery of the same input mid-completion.
+            running.send(msg(), "user-1").await;
+            // Barrier: the router forwards inputs and subscribes in arrival
+            // order, and the driver's biased `select!` handles a pending input
+            // (running its arm to completion, including the dedup check and
+            // any interrupt) before a subscribe request. So once the subscribe
+            // is acked, the redelivery has been fully handled.
+            let (sub_tx, _sub_rx) = mpsc::unbounded_channel();
+            running.subscribe(ThreadId::from_ref("t1"), sub_tx).await;
+            ctrl.send_text(" and the rest");
+            ctrl.finish();
+            let texts = collect_until_finished(&mut rx).await;
+            assert!(
+                texts.join("").contains("and the rest"),
+                "completion must not be cancelled: {texts:?}"
+            );
+            assert!(
+                ctrl.try_next_request().is_none(),
+                "no second completion round expected"
+            );
+
+            let stored = conv
+                .thread_messages(ThreadId::from_ref("t1"))
+                .unwrap_or_default();
+            assert!(
+                !stored
+                    .iter()
+                    .any(|(m, _)| matches!(m, crate::message::InfinityMessage::Interrupt)),
+                "no spurious interrupt entry: {stored:?}"
+            );
+        })
+        .await;
+}
+
 /// A non-user-text input (e.g. a stale tool result) arriving while a
 /// completion is streaming must not interrupt it.
 #[tokio::test(flavor = "current_thread")]

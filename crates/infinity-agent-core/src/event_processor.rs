@@ -247,12 +247,37 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
         })
     }
 
+    /// Whether the input with dedup id `message_id` was already handled:
+    /// first the in-process set, then the conversation store (caching a
+    /// store hit in the set). This is the check [`Self::handle_input`] uses
+    /// to drop redelivered inputs.
+    pub async fn is_input_processed(&self, message_id: &str) -> Result<bool, BoxError> {
+        if self.processed_message_ids.borrow().contains(message_id) {
+            tracing::info!("Message {} already processed, skipping", message_id);
+            return Ok(true);
+        }
+        if self
+            .conversation_store
+            .is_message_processed(&self.thread_id, message_id)
+            .await
+            .map_err(|e| Box::new(e) as BoxError)?
+        {
+            tracing::info!("Message {} already persisted, skipping", message_id);
+            self.processed_message_ids
+                .borrow_mut()
+                .insert(message_id.to_owned());
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Fold an incoming input into history unless its dedup id has already
     /// been processed — either during this process lifetime (tracked in
     /// memory) or durably, by a previous incarnation of the thread (looked up
     /// in the conversation store). Returns `false` for duplicates and for
     /// inputs [`Self::handle_content`] ignores. This is the only place dedup
-    /// ids are checked and recorded.
+    /// ids are recorded (the local driver also checks them, through
+    /// [`Self::is_input_processed`], before interrupting a completion).
     ///
     /// Anything this commits as known-safe (an interrupt marker settling a
     /// tool call) is made durable by the step's commit barrier right after
@@ -262,18 +287,7 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
         message: InfinityMessage,
         message_id: String,
     ) -> Result<bool, BoxError> {
-        if self.processed_message_ids.borrow().contains(&message_id) {
-            tracing::info!("Message {} already processed, skipping", message_id);
-            return Ok(false);
-        }
-        if self
-            .conversation_store
-            .is_message_processed(&self.thread_id, &message_id)
-            .await
-            .map_err(|e| Box::new(e) as BoxError)?
-        {
-            tracing::info!("Message {} already persisted, skipping", message_id);
-            self.processed_message_ids.borrow_mut().insert(message_id);
+        if self.is_input_processed(&message_id).await? {
             return Ok(false);
         }
         let is_new = self.fold(message, Some(message_id.clone()))?;
