@@ -210,6 +210,55 @@
   color: var(--accent-yellow);
 }
 
+.remoteItem {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 3px 0;
+  font-size: 11px;
+}
+
+.remoteItemHeader {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.remoteItemName {
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remoteItemState {
+  white-space: nowrap;
+}
+.remoteItem[data-status="connecting"] .remoteItemState {
+  color: var(--accent-yellow);
+}
+.remoteItem[data-status="disconnected"] .remoteItemState {
+  color: var(--accent-red);
+}
+
+.remoteItemElapsed {
+  margin-left: auto;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Indented to line up with the name, past the status dot. */
+.remoteItemError {
+  padding-left: 12px;
+  color: var(--accent-red);
+  font-size: 10.5px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
 .remoteBannerDot {
   width: 6px;
   height: 6px;

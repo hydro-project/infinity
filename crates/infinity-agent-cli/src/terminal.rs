@@ -969,7 +969,7 @@ where
                                                                 }
                                                                 Ok(available_models.clone())
                                                             }
-                                                            Some(RemoteStatus::Connecting) => Err("still connecting".to_owned()),
+                                                            Some(RemoteStatus::Connecting { .. }) => Err("still connecting".to_owned()),
                                                             Some(RemoteStatus::Disconnected { reason }) => Err(format!("disconnected: {reason}")),
                                                             None => Err("unknown remote".to_owned()),
                                                         };

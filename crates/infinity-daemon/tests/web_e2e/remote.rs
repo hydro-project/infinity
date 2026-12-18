@@ -72,6 +72,11 @@ async fn remote_session_reattaches_after_remote_drops() -> Result<(), BoxError> 
             expect(page.get_by_placeholder("Connecting…", true).await)
                 .to_be_disabled()
                 .await?;
+            // The sidebar banner shows how long the remote has been in its
+            // current (non-connected) state.
+            expect(page.locator("[data-testid='remote-status-elapsed']").await)
+                .to_be_visible()
+                .await?;
 
             // The remote comes back: the UI re-attaches by itself.
             remote.set_link(RemoteLink::Up);
@@ -87,6 +92,59 @@ async fn remote_session_reattaches_after_remote_drops() -> Result<(), BoxError> 
                 "Second reply.",
             )
             .await?;
+
+            harness.close().await?;
+            Ok(())
+        })
+        .await
+}
+
+/// While a remote is not connected, the sidebar banner shows how long it has
+/// been in its current state and, while retrying, the previous attempt's
+/// error. The daemon's clock is frozen at [`DAEMON_TIME_MS`] and the page's at
+/// 3m12s later, so the timer renders deterministically.
+#[tokio::test]
+async fn remote_banner_shows_time_in_state() -> Result<(), BoxError> {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (local_model, _local_ctrl) = mock_model();
+            let (remote_model, _ctrl) = mock_model();
+            let remote = FlakyRemote::start(remote_model).await?;
+            // The first control connection attempt fails.
+            remote.set_link(RemoteLink::RejectNew);
+            let daemon = start_daemon_with_remotes(
+                mock_providers(local_model),
+                vec![],
+                vec![remote.config()],
+            )
+            .await?;
+            let harness = BrowserHarness::launch().await?;
+            let page = harness
+                .open_at(daemon.port, DAEMON_TIME_MS + (3 * 60 + 12) * 1000)
+                .await?;
+            let status = page.locator("[data-testid='remote-status']").await;
+            expect(status.clone())
+                .to_have_attribute("data-status", "disconnected")
+                .await?;
+            expect(page.locator("[data-testid='remote-status-error']").await)
+                .to_have_text("remote closed before Welcome")
+                .await?;
+
+            // The retry hangs, so the remote stays "connecting", still
+            // showing why the previous attempt failed.
+            remote.set_link(RemoteLink::Silent);
+            expect(status)
+                .with_timeout(REMOTE_RECOVERY_TIMEOUT)
+                .to_have_attribute("data-status", "connecting")
+                .await?;
+            expect(page.locator("[data-testid='remote-status-error']").await)
+                .to_have_text("remote closed before Welcome")
+                .await?;
+            expect(page.locator("[data-testid='remote-status-elapsed']").await)
+                .to_have_text("3m 12s")
+                .await?;
+            assert_screenshot(&page, "remote-banner-connecting", &[]).await?;
 
             harness.close().await?;
             Ok(())

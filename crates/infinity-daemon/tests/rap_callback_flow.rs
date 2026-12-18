@@ -50,6 +50,7 @@ async fn start_harness() -> Result<TestHarness, BoxError> {
             callback_url: callback_url.clone(),
             user_rap_config: None,
             id_source: Arc::new(SequentialIdSource::new()),
+            clock: Arc::new(infinity_daemon::clock::SystemClock),
         },
         vec![(
             "mock".to_owned(),
