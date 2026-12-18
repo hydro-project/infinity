@@ -585,7 +585,14 @@ pub struct ModelRef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RemoteStatus {
     /// The control connection is being (re)established.
-    Connecting,
+    Connecting {
+        /// Why the previous attempt failed, if this is a retry. Retries can
+        /// start immediately after a failure (when the failed attempt took
+        /// longer than the retry interval), so a `Disconnected` status may
+        /// only be visible for an instant; this keeps the error visible.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_error: Option<String>,
+    },
     /// Connected; the remote's model catalog (from its `Welcome`) is known.
     /// Clients should present this list — rather than the local daemon's
     /// `available_models` — when the active session lives on this remote.
@@ -603,6 +610,12 @@ pub enum RemoteStatus {
 pub struct RemoteInfo {
     pub name: RemoteName,
     pub status: RemoteStatus,
+    /// When `status` was last set (RFC 3339, UTC), so clients can show how
+    /// long the remote has been in its current state. Refreshed on every
+    /// (re)connection attempt, not only when the status kind changes. `None`
+    /// from daemons that predate this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_since: Option<String>,
 }
 
 #[cfg(test)]

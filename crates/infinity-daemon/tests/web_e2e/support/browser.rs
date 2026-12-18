@@ -43,6 +43,20 @@ impl BrowserHarness {
     }
 
     pub(crate) async fn open(&self, port: u16) -> Result<Page, BoxError> {
+        self.open_page(port).await
+    }
+
+    /// Like [`Self::open`], with the page's `Date.now()` frozen at `time_ms`
+    /// (milliseconds since the Unix epoch) — e.g. relative to
+    /// [`super::DAEMON_TIME_MS`] for deterministic elapsed-time rendering.
+    /// Timers still run in real time.
+    pub(crate) async fn open_at(&self, port: u16, time_ms: i64) -> Result<Page, BoxError> {
+        let time_ms = u64::try_from(time_ms).map_err(|e| format!("invalid time: {e}"))?;
+        self.context.clock().set_fixed_time(time_ms).await?;
+        self.open_page(port).await
+    }
+
+    async fn open_page(&self, port: u16) -> Result<Page, BoxError> {
         let page = self.context.new_page().await?;
         page.goto(&format!("http://127.0.0.1:{port}/"), None)
             .await?;

@@ -50,7 +50,12 @@ export interface ModelRef {
  * externally-tagged Rust enum (like `DaemonMessage`).
  */
 export type RemoteStatus =
-  | "Connecting"
+  | {
+      Connecting: {
+        /** Why the previous attempt failed, if this is a retry. */
+        last_error?: string;
+      };
+    }
   | {
       Connected: {
         available_models: ModelInfo[];
@@ -62,6 +67,31 @@ export type RemoteStatus =
 export interface RemoteInfo {
   name: string;
   status: RemoteStatus;
+  /**
+   * When `status` was last set (RFC 3339, UTC). Refreshed on every
+   * (re)connection attempt. Absent from daemons that predate it.
+   */
+  status_since?: string;
+}
+
+/**
+ * Compact elapsed time since `since` (an RFC 3339 timestamp), e.g. `"42s"`,
+ * `"3m 12s"`, `"2h 5m"`, `"1d 3h"`. `null` if `since` is missing or invalid.
+ */
+export function formatElapsedSince(
+  since: string | undefined,
+  now: number,
+): string | null {
+  if (since === undefined) return null;
+  const start = Date.parse(since);
+  if (Number.isNaN(start)) return null;
+  const secs = Math.max(0, Math.floor((now - start) / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ${secs % 60}s`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ${mins % 60}m`;
+  return `${Math.floor(hours / 24)}d ${hours % 24}h`;
 }
 
 /**
@@ -76,30 +106,29 @@ export function remoteOfThread(threadRef: string): string | null {
 export type RemoteStatusKind = "connected" | "connecting" | "disconnected";
 
 export function remoteStatusKind(status: RemoteStatus): RemoteStatusKind {
-  if (status === "Connecting") return "connecting";
+  if ("Connecting" in status) return "connecting";
   if ("Connected" in status) return "connected";
   return "disconnected";
 }
 
-/** Human-readable status, e.g. for the sidebar banner. */
-export function remoteStatusLabel(status: RemoteStatus): string {
-  if (status === "Connecting") return "connecting";
-  if ("Connected" in status) return "connected";
-  return `disconnected: ${status.Disconnected.reason}`;
+/**
+ * The error to show for a remote: why it disconnected or, while retrying,
+ * why the previous attempt failed. `null` when there is none.
+ */
+export function remoteStatusError(status: RemoteStatus): string | null {
+  if ("Disconnected" in status) return status.Disconnected.reason;
+  if ("Connecting" in status) return status.Connecting.last_error ?? null;
+  return null;
 }
 
 /** The remote's model catalog, or `[]` when it is not connected. */
 export function remoteModels(status: RemoteStatus): ModelInfo[] {
-  return status !== "Connecting" && "Connected" in status
-    ? status.Connected.available_models
-    : [];
+  return "Connected" in status ? status.Connected.available_models : [];
 }
 
 /** The remote's failed providers, or `[]` when it is not connected. */
 export function remoteFailedProviders(status: RemoteStatus): ProviderFailure[] {
-  return status !== "Connecting" && "Connected" in status
-    ? (status.Connected.failed_providers ?? [])
-    : [];
+  return "Connected" in status ? (status.Connected.failed_providers ?? []) : [];
 }
 
 export interface TokenUsage {

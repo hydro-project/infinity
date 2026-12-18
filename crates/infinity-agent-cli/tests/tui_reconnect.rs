@@ -24,6 +24,7 @@ fn remotes(status: RemoteStatus) -> Vec<RemoteInfo> {
     vec![RemoteInfo {
         name: "box".into(),
         status,
+        status_since: None,
     }]
 }
 
@@ -87,7 +88,7 @@ async fn reattaches_to_remote_session_when_remote_connects() {
             // Startup: the remote is still connecting, so `--session` must not
             // send a Connect that would fail.
             from_daemon_tx
-                .send(welcome(RemoteStatus::Connecting))
+                .send(welcome(RemoteStatus::Connecting { last_error: None }))
                 .expect("bug: client dropped");
             let _client = tokio::task::spawn_local(daemon_client::run_client(
                 VirtualTerm::new(Arc::clone(&emu)),
@@ -138,7 +139,7 @@ async fn reattaches_to_remote_session_when_remote_connects() {
             // A status change that isn't "connected" doesn't trigger a retry.
             from_daemon_tx
                 .send(DaemonMessage::RemotesUpdated {
-                    remotes: remotes(RemoteStatus::Connecting),
+                    remotes: remotes(RemoteStatus::Connecting { last_error: None }),
                 })
                 .expect("bug: client dropped");
             settle().await;

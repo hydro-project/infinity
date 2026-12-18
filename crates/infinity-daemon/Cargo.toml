@@ -56,7 +56,7 @@ playwright-rs = { version = "0.14", optional = true, default-features = false, f
 nix = { version = "0.31", features = ["signal"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 axum = { workspace = true }
 rap-test-servers = { path = "../rap-test-servers" }
 infinity-provider-protocol = { path = "../infinity-provider-protocol", version = "^0.2.0", features = ["mock"] }

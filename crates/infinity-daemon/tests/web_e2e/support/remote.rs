@@ -18,6 +18,10 @@ pub(crate) enum RemoteLink {
     /// `Welcome` — what a dead remote behind a still-listening tunnel looks
     /// like ("remote closed before Welcome").
     RejectNew,
+    /// Accept connections and hold them open without ever sending the
+    /// remote's `Welcome` — an attempt that hangs, leaving the remote
+    /// "connecting".
+    Silent,
 }
 
 /// A second in-process daemon acting as the remote "box", reachable through a
@@ -76,11 +80,23 @@ impl FlakyRemote {
                         Ok(conn) => conn,
                         Err(e) => panic!("remote proxy accept failed: {e}"),
                     };
-                    if link.get() == RemoteLink::RejectNew {
-                        drop(client);
-                        continue;
-                    }
                     let mut severed = sever.subscribe();
+                    match link.get() {
+                        RemoteLink::Up => {}
+                        RemoteLink::RejectNew => {
+                            drop(client);
+                            continue;
+                        }
+                        RemoteLink::Silent => {
+                            tokio::task::spawn_local(async move {
+                                let _client = client;
+                                // Errs once the remote is dropped; either way,
+                                // stop holding the connection.
+                                let _ = severed.changed().await;
+                            });
+                            continue;
+                        }
+                    }
                     let daemon_sock = daemon_sock.clone();
                     tokio::task::spawn_local(async move {
                         let mut upstream = tokio::net::UnixStream::connect(&daemon_sock)

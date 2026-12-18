@@ -46,7 +46,7 @@ Each entry has two fields:
 | `name` | string | A short label for this remote. Shows as a prefix in the session picker. |
 | `ssh_args` | string[] | Arguments passed directly to `ssh`. Can be a hostname, user@host, or any combination of SSH flags. |
 
-The daemon reads this file on startup and establishes an SSH tunnel to each remote's `~/.infinity/daemon.sock`.
+Restart the daemon (`infinity daemon restart`) after editing the file.
 
 ## SSH Setup
 
@@ -79,21 +79,13 @@ Once configured, remote sessions appear in the session picker (`/load` or Ctrl+L
     devbox/ghi789  frontend  1 hour ago
 ```
 
-Select a remote session and interact with it exactly like a local one; the daemon proxies all communication through the SSH tunnel transparently.
+Select a remote session and interact with it exactly like a local one.
 
 You can also start new sessions on a remote by SSHing in and running `infinity` there. The session will show up in your local picker automatically.
 
-## Connection Status
-
-The daemon auto-reconnects if an SSH tunnel drops, retrying every 5 seconds. Connection status for each remote is visible in the UI:
-
-- **connecting**: establishing the SSH tunnel
-- **connected**: tunnel is active, remote sessions are available
-- **disconnected**: tunnel failed (hover or check logs for the reason)
-
 ## Migrating Sessions Between Machines
 
-A session doesn't have to stay where it started. From the desktop web UI you can migrate a session between your local daemon and any configured remote (in either direction). The daemon orchestrates the move: it shuts down the source session, transfers the conversation history and thread tree, and asks the session's RAP servers (like the sandbox) to migrate their state to servers on the destination. Pick the session, choose a destination and working directory, and continue the conversation on the other machine.
+From the desktop web UI you can migrate a session between your local machine and any configured remote (in either direction): pick the session, choose a destination and working directory, and continue the conversation on the other machine.
 
 ## Requirements
 

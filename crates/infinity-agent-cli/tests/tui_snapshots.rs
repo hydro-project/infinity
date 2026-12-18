@@ -234,6 +234,7 @@ fn devbox_remote() -> infinity_protocol::RemoteInfo {
             ],
             failed_providers: Vec::new(),
         },
+        status_since: None,
     }
 }
 
@@ -371,7 +372,8 @@ async fn model_picker_picks_up_remotes_updated() {
     let h = TuiHarness::spawn_with(common::HarnessOptions {
         remotes: vec![infinity_protocol::RemoteInfo {
             name: "devbox".into(),
-            status: infinity_protocol::RemoteStatus::Connecting,
+            status: infinity_protocol::RemoteStatus::Connecting { last_error: None },
+            status_since: None,
         }],
         ..common::HarnessOptions::default()
     })

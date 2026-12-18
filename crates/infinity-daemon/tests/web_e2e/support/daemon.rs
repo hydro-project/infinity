@@ -80,6 +80,14 @@ pub(crate) async fn start_daemon_with_remotes(
     })
 }
 
+/// The fixed wall-clock time of every test daemon (2026-01-01T00:00:00Z), in
+/// milliseconds since the Unix epoch.
+pub(crate) const DAEMON_TIME_MS: i64 = 1_767_225_600_000;
+
+fn daemon_time() -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp_millis(DAEMON_TIME_MS).expect("bug: valid timestamp")
+}
+
 /// Build a session manager (with its RAP callback server) on `state_dir`.
 pub(crate) async fn build_manager(
     state_dir: &std::path::Path,
@@ -96,6 +104,9 @@ pub(crate) async fn build_manager(
             // Deterministic session/thread ids keep rendered ids (sidebar,
             // thread badges) byte-identical across runs for screenshots.
             id_source: Arc::new(SequentialIdSource::new()),
+            // A frozen clock keeps rendered timestamps deterministic; the
+            // browser's clock is pinned relative to it (see `BrowserHarness`).
+            clock: Arc::new(infinity_daemon::clock::FixedClock(daemon_time())),
         },
         providers,
         vec![],
