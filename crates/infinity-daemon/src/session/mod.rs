@@ -64,6 +64,10 @@ pub struct SessionManagerConfig {
     /// deterministic. Shared (`Arc`) between the manager and the
     /// conversation store so all ids come from one sequence.
     pub id_source: Arc<dyn IdSource>,
+    /// Wall clock for user-visible timestamps (e.g. remote connection
+    /// status). Production uses [`crate::clock::SystemClock`]; tests use
+    /// [`crate::clock::FixedClock`] so rendered times are deterministic.
+    pub clock: Arc<dyn crate::clock::Clock>,
 }
 
 /// Manages all sessions on top of a single, daemon-lifetime agent system.
@@ -83,6 +87,7 @@ pub struct SessionManager {
     /// Source of new session ids (thread ids come from the conversation
     /// store, which shares the same source).
     id_source: Arc<dyn IdSource>,
+    clock: Arc<dyn crate::clock::Clock>,
     /// Spawned model provider processes. Held so the providers stay alive
     /// for the daemon's lifetime (the processes are killed on drop).
     _provider_processes: Vec<tokio::process::Child>,
@@ -132,6 +137,7 @@ impl SessionManager {
                 callback_url,
                 user_rap_config: Some(config::user_config_path()?),
                 id_source: Arc::new(crate::ids::UuidIdSource),
+                clock: Arc::new(crate::clock::SystemClock),
             },
             providers,
             processes,
@@ -167,6 +173,7 @@ impl SessionManager {
             callback_url,
             user_rap_config,
             id_source,
+            clock,
         } = config;
         let catalog = Arc::new(ModelCatalog::new(providers, provider_failures).await?);
 
@@ -404,6 +411,7 @@ impl SessionManager {
             state_store,
             catalog,
             id_source,
+            clock,
             _provider_processes: provider_processes,
             broadcast_clients,
             remote_daemons: None,
@@ -424,6 +432,7 @@ impl SessionManager {
         self.remote_daemons = Some(crate::remote::RemoteDaemons::new(
             configs,
             self.broadcast_clients.clone(),
+            self.clock.clone(),
         ));
     }
 

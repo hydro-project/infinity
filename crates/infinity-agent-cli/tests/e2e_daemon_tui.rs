@@ -99,6 +99,7 @@ impl E2eHarness {
                 callback_url,
                 user_rap_config: None,
                 id_source: Arc::new(SequentialIdSource::new()),
+                clock: Arc::new(infinity_daemon::clock::SystemClock),
             },
             providers,
             vec![],
