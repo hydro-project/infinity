@@ -4,6 +4,15 @@ expression: compaction_child_req.chat_history
 ---
 [
   {
+    "role": "user",
+    "content": [
+      {
+        "type": "text",
+        "text": "[Thread info] The root thread ID of this conversation is `t1`. Unless a later message tells you that you are inside another thread, you are in the root thread: your current thread ID is `t1`."
+      }
+    ]
+  },
+  {
     "role": "assistant",
     "content": [
       {

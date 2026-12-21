@@ -237,7 +237,14 @@ pub enum ThreadLogEntry {
     },
     /// A compaction summary covering the thread's first `up_to_order`
     /// messages.
-    CompactionSummary { summary: String, up_to_order: i64 },
+    CompactionSummary {
+        summary: String,
+        up_to_order: i64,
+        /// The system prompt snapshot recorded with the compaction (absent
+        /// in logs written before it was).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_prompt: Option<String>,
+    },
 }
 
 /// The contents of a thread log after loading. Message ids follow the
@@ -348,9 +355,11 @@ impl ThreadLog<'_> {
                 ThreadLogEntry::CompactionSummary {
                     summary,
                     up_to_order,
+                    system_prompt,
                 } => loaded.compaction_summaries.push(CompactionSummary {
                     summary,
                     up_to_order,
+                    system_prompt,
                 }),
             }
         }
@@ -464,6 +473,7 @@ impl ThreadLog<'_> {
                 ThreadLogEntry::CompactionSummary {
                     summary: c.summary.clone(),
                     up_to_order: c.up_to_order,
+                    system_prompt: c.system_prompt.clone(),
                 }
             }))
             .collect();
@@ -516,6 +526,7 @@ mod tests {
         log.append(&[ThreadLogEntry::CompactionSummary {
             summary: "s".to_owned(),
             up_to_order: 2,
+            system_prompt: None,
         }])
         .expect("append compaction");
 

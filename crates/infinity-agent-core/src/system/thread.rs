@@ -237,6 +237,26 @@ where
             .is_some_and(|(_, name)| name != CLOSE_THREAD_TOOL)
     }
 
+    /// Whether `msg` is a compaction thread's close report. It is applied as
+    /// a compaction rather than shown to the model (see `prepare_input`), so
+    /// it is never deferred behind a pending tool call — later inputs must
+    /// see the compacted view.
+    pub(crate) async fn is_compaction_report(&self, msg: &InputMessage) -> Result<bool, BoxError> {
+        let Some(SyntheticKind::Tagged(TaggedSyntheticKind::ThreadReport {
+            child_thread_id,
+            closed: true,
+            ..
+        })) = &msg.synthetic
+        else {
+            return Ok(false);
+        };
+        self.inner
+            .conversation_store
+            .is_compaction_thread(child_thread_id)
+            .await
+            .map_err(|e| Box::new(e) as BoxError)
+    }
+
     /// Apply the deferral policy to a batch of inputs.
     ///
     /// While the thread waits on a pending active tool call, deferrable
@@ -282,7 +302,10 @@ where
 
         let mut batch = Vec::new();
         for (msg, id) in inputs {
-            if is_deferrable_synthetic_event(&msg) && defer.push(msg.clone(), id.clone()).await? {
+            if is_deferrable_synthetic_event(&msg)
+                && !self.is_compaction_report(&msg).await?
+                && defer.push(msg.clone(), id.clone()).await?
+            {
                 continue;
             }
             batch.push((msg, id));
@@ -431,6 +454,12 @@ where
         // happens (interruption notifications below already need the
         // notifier; a completion needs the tools).
         let config = self.resolved_config().await?;
+        // Before any input is folded, so a first record is a plain
+        // known-safe append (see `ensure_system_prompt`).
+        self.history
+            .ensure_system_prompt(event_processor::configured_system_prompt(
+                config.extra_system_prompt.as_deref(),
+            ));
 
         // ── Prepare phase: fold each input into history ──
         let mut any_ready = false;
@@ -514,6 +543,7 @@ where
             // Stamped per-call during synchronous tool execution (see
             // `run_completion`); meaningless at step scope.
             safe_spawn_point: None,
+            system_prompt: self.history.system_prompt(),
         };
 
         observer.on_event(&thread_id, &AgentEvent::CompletionStarted);
@@ -531,7 +561,6 @@ where
                 &tool_defs,
                 &tool_registry,
                 &tool_context,
-                config.extra_system_prompt.as_deref(),
                 cancel,
             ));
 

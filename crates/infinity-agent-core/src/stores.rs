@@ -60,6 +60,12 @@ pub struct ThreadInfo {
 pub struct CompactionSummary {
     pub summary: String,
     pub up_to_order: i64,
+    /// The system prompt in effect at the cutoff, persisted with the summary
+    /// so a view headed by it keeps that prompt (see
+    /// [`InfinityMessage::SystemPrompt`]). `None` for summaries written
+    /// before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
 }
 
 /// One thread's message history plus an index of its dedup ids, kept
@@ -404,6 +410,7 @@ impl ConversationStore for InMemoryConversationStore {
         thread_id: &ThreadId<str>,
         summary: &str,
         up_to_order: i64,
+        system_prompt: Option<&str>,
     ) -> Result<(), Self::Error> {
         let mut cs = self
             .compaction_summaries
@@ -414,6 +421,7 @@ impl ConversationStore for InMemoryConversationStore {
             .push(CompactionSummary {
                 summary: summary.to_owned(),
                 up_to_order,
+                system_prompt: system_prompt.map(str::to_owned),
             });
         Ok(())
     }
@@ -422,7 +430,7 @@ impl ConversationStore for InMemoryConversationStore {
         &self,
         thread_id: &ThreadId<str>,
         up_to_order: Option<i64>,
-    ) -> Result<Option<(String, i64)>, Self::Error> {
+    ) -> Result<Option<CompactionSummary>, Self::Error> {
         let cs = self
             .compaction_summaries
             .lock()
@@ -431,7 +439,7 @@ impl ConversationStore for InMemoryConversationStore {
             v.iter()
                 .rev()
                 .find(|s| up_to_order.is_none_or(|n| s.up_to_order <= n))
-                .map(|s| (s.summary.clone(), s.up_to_order))
+                .cloned()
         }))
     }
 }
