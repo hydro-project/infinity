@@ -169,6 +169,31 @@ pub(crate) async fn drive_thread<C, S, H, O>(
                         batch.push(item);
                     }
 
+                    // Redelivered user text is dropped later by dedup, so it
+                    // must not interrupt the completion. Drop it here and
+                    // only interrupt if fresh user text remains.
+                    let mut fresh_batch = Vec::with_capacity(batch.len());
+                    for (msg, id) in batch {
+                        if is_user_text_input(&msg) {
+                            match thread.is_input_processed(&id).await {
+                                Ok(true) => continue,
+                                Ok(false) => {}
+                                Err(e) => {
+                                    // Treat as not processed: interrupt as
+                                    // before; the step's own dedup check
+                                    // will surface the error.
+                                    tracing::warn!(
+                                        "Failed to check whether message {} was processed: {}",
+                                        id,
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                        fresh_batch.push((msg, id));
+                    }
+                    let batch = fresh_batch;
+
                     if batch.iter().any(|(msg, _)| is_user_text_input(msg)) {
                         // User text interrupts the in-flight completion.
                         let res = in_flight

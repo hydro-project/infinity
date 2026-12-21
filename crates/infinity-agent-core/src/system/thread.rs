@@ -193,6 +193,12 @@ where
         }
     }
 
+    /// Whether the input with dedup id `message_id` was already handled
+    /// (see [`HistoryManager::is_input_processed`]).
+    pub async fn is_input_processed(&self, message_id: &str) -> Result<bool, BoxError> {
+        self.history.is_input_processed(message_id).await
+    }
+
     /// If the last history entry is an unanswered tool call, its
     /// `(tool_call_id, tool_name)`.
     pub fn pending_tool_call(&self) -> Option<(String, String)> {
