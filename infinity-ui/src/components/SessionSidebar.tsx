@@ -1,7 +1,8 @@
 import { useCallback, useRef, useState, useEffect, memo, useMemo } from "react";
 import {
+  formatElapsedSince,
+  remoteStatusError,
   remoteStatusKind,
-  remoteStatusLabel,
   type SessionInfo,
   type SubthreadInfo,
   type RemoteInfo,
@@ -244,6 +245,19 @@ export const SessionSidebar = memo(function SessionSidebar({
 
   const [showArchived, setShowArchived] = useState(false);
 
+  // Tick once a second while any remote is not connected, so the banner's
+  // "time in this state" stays current.
+  const anyRemoteDown = remotes.some(
+    (r) => remoteStatusKind(r.status) !== "connected",
+  );
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!anyRemoteDown) return;
+    setNow(Date.now());
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [anyRemoteDown]);
+
   const disconnectedRemotes = useMemo(
     () =>
       new Set(
@@ -351,23 +365,50 @@ export const SessionSidebar = memo(function SessionSidebar({
           </div>
         </div>
       )}
-      {remotes.some((r) => remoteStatusKind(r.status) !== "connected") && (
+      {anyRemoteDown && (
         <div className={css.remoteBanner}>
           {remotes
             .filter((r) => remoteStatusKind(r.status) !== "connected")
-            .map((r) => (
-              <div
-                key={r.name}
-                className={css.remoteBannerItem}
-                data-status={remoteStatusKind(r.status)}
-              >
-                <span
-                  className={css.remoteBannerDot}
-                  data-status={remoteStatusKind(r.status)}
-                />
-                {r.name}: {remoteStatusLabel(r.status)}
-              </div>
-            ))}
+            .map((r) => {
+              const kind = remoteStatusKind(r.status);
+              const elapsed = formatElapsedSince(r.status_since, now);
+              const error = remoteStatusError(r.status);
+              return (
+                <div
+                  key={r.name}
+                  className={css.remoteItem}
+                  data-status={kind}
+                  data-testid="remote-status"
+                >
+                  <div className={css.remoteItemHeader}>
+                    <span className={css.remoteBannerDot} data-status={kind} />
+                    <span className={css.remoteItemName}>{r.name}</span>
+                    <span className={css.remoteItemState}>{kind}</span>
+                    {elapsed !== null && (
+                      <span
+                        className={css.remoteItemElapsed}
+                        data-testid="remote-status-elapsed"
+                        title={
+                          r.status_since !== undefined
+                            ? `since ${new Date(r.status_since).toLocaleString()}`
+                            : undefined
+                        }
+                      >
+                        {elapsed}
+                      </span>
+                    )}
+                  </div>
+                  {error !== null && (
+                    <div
+                      className={css.remoteItemError}
+                      data-testid="remote-status-error"
+                    >
+                      {error}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
         </div>
       )}
       {sessionList}

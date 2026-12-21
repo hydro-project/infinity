@@ -45,7 +45,8 @@ export type {
 export {
   remoteStatusKind,
   remoteOfThread,
-  remoteStatusLabel,
+  remoteStatusError,
+  formatElapsedSince,
   remoteModels,
   remoteFailedProviders,
 } from "./types";

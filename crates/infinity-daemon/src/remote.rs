@@ -11,6 +11,12 @@ use tokio::sync::mpsc;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Minimum time between the starts of consecutive control-connection
+/// attempts after a failure or disconnect. A connection that drops after
+/// being up for longer than this reconnects immediately; one that keeps
+/// failing quickly is retried at most this often.
+const RECONNECT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 pub type BroadcastClients = Arc<std::sync::Mutex<Vec<mpsc::UnboundedSender<DaemonMessage>>>>;
 
 #[derive(serde::Serialize, Deserialize, Clone, Debug)]
@@ -37,8 +43,13 @@ pub use infinity_protocol::RemoteStatus;
 
 pub struct RemoteState {
     /// Connection status; the `Connected` variant carries the remote's model
-    /// catalog from its `Welcome`.
-    pub status: RemoteStatus,
+    /// catalog from its `Welcome`. Set via [`RemoteState::set_status`] so
+    /// `status_since` stays in sync.
+    status: RemoteStatus,
+    /// When `status` was last set (RFC 3339, UTC).
+    status_since: String,
+    /// Source of `status_since` timestamps.
+    clock: Arc<dyn crate::clock::Clock>,
     pub sessions: HashMap<infinity_protocol::ThreadRef, SessionInfo>,
     /// Local socket path for the SSH tunnel (set when connected).
     pub local_sock: Option<std::path::PathBuf>,
@@ -47,6 +58,14 @@ pub struct RemoteState {
     reset: Option<Arc<tokio::sync::Notify>>,
     /// SSH args for this remote.
     pub ssh_args: Vec<String>,
+}
+
+impl RemoteState {
+    /// Update the connection status, recording when it was set.
+    fn set_status(&mut self, status: RemoteStatus) {
+        self.status = status;
+        self.status_since = self.clock.now().to_rfc3339();
+    }
 }
 
 type RemoteMap = Arc<std::sync::Mutex<HashMap<infinity_protocol::RemoteName, RemoteState>>>;
@@ -58,13 +77,19 @@ pub struct RemoteDaemons {
 }
 
 impl RemoteDaemons {
-    pub fn new(configs: Vec<RemoteConfig>, broadcast_clients: BroadcastClients) -> Self {
+    pub fn new(
+        configs: Vec<RemoteConfig>,
+        broadcast_clients: BroadcastClients,
+        clock: Arc<dyn crate::clock::Clock>,
+    ) -> Self {
         let remotes: RemoteMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
         for cfg in &configs {
             remotes.lock().expect("bug: mutex poisoned").insert(
                 cfg.name.clone(),
                 RemoteState {
-                    status: RemoteStatus::Connecting,
+                    status: RemoteStatus::Connecting { last_error: None },
+                    status_since: clock.now().to_rfc3339(),
+                    clock: clock.clone(),
                     sessions: HashMap::new(),
                     local_sock: None,
                     reset: None,
@@ -233,9 +258,9 @@ impl RemoteDaemons {
             if state.local_sock.as_deref() != Some(local_sock) {
                 return;
             }
-            state.status = RemoteStatus::Disconnected {
+            state.set_status(RemoteStatus::Disconnected {
                 reason: error.to_string(),
-            };
+            });
             state.sessions.clear();
             state.local_sock = None;
             if let Some(reset) = state.reset.take() {
@@ -532,10 +557,19 @@ async fn control_worker(
 ) {
     let name = cfg.name.clone();
     loop {
+        tracing::info!("Remote '{}' connecting", name);
+        let attempt_started = tokio::time::Instant::now();
         {
             let mut map = remotes.lock().expect("bug: mutex poisoned");
             if let Some(state) = map.get_mut(&name) {
-                state.status = RemoteStatus::Connecting;
+                // Carry the previous failure over, so clients can still show
+                // it while this attempt is in progress.
+                let last_error = match &state.status {
+                    RemoteStatus::Disconnected { reason } => Some(reason.clone()),
+                    RemoteStatus::Connecting { last_error } => last_error.clone(),
+                    RemoteStatus::Connected { .. } => None,
+                };
+                state.set_status(RemoteStatus::Connecting { last_error });
             }
             drop(map);
             broadcast(
@@ -573,7 +607,7 @@ async fn control_worker(
         {
             let mut map = remotes.lock().expect("bug: mutex poisoned");
             if let Some(state) = map.get_mut(&name) {
-                state.status = RemoteStatus::Disconnected { reason };
+                state.set_status(RemoteStatus::Disconnected { reason });
                 state.sessions.clear();
                 state.local_sock = None;
                 state.reset = None;
@@ -586,7 +620,7 @@ async fn control_worker(
             },
         );
 
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        tokio::time::sleep_until(attempt_started + RECONNECT_INTERVAL).await;
     }
 }
 
@@ -652,10 +686,10 @@ async fn control_worker_inner(
         if let Some(state) = map.get_mut(name) {
             state.local_sock = Some(tunnel.local_sock().to_owned());
             state.reset = Some(reset.clone());
-            state.status = RemoteStatus::Connected {
+            state.set_status(RemoteStatus::Connected {
                 available_models,
                 failed_providers,
-            };
+            });
             state.sessions = sessions;
         }
     }
@@ -707,6 +741,7 @@ fn build_remote_info_list(remotes: &RemoteMap) -> Vec<infinity_protocol::RemoteI
         .map(|(name, state)| infinity_protocol::RemoteInfo {
             name: name.clone(),
             status: state.status.clone(),
+            status_since: Some(state.status_since.clone()),
         })
         .collect()
 }
@@ -715,4 +750,80 @@ fn broadcast(bc: &BroadcastClients, msg: DaemonMessage) {
     bc.lock()
         .expect("bug: mutex poisoned")
         .retain(|tx| tx.send(msg.clone()).is_ok());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn welcome() -> Bytes {
+        Bytes::from(
+            serde_json::to_vec(&DaemonMessage::Welcome {
+                sessions: HashMap::new(),
+                available_models: Vec::new(),
+                default_model_name: String::new(),
+                default_context_window: 0,
+                provider_name: String::new(),
+                remotes: Vec::new(),
+                failed_providers: Vec::new(),
+            })
+            .expect("bug: serialization failed"),
+        )
+    }
+
+    /// The reconnect delay is measured from the start of the previous attempt:
+    /// a connection that drops after being up for a while reconnects
+    /// immediately, while one that fails right away waits out the rest of
+    /// [`RECONNECT_INTERVAL`].
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn reconnect_delay_counts_from_previous_attempt() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let sock = dir.path().join("remote.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).expect("bind test socket");
+
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let broadcast_clients: BroadcastClients = Arc::default();
+                let _remotes = RemoteDaemons::new(
+                    vec![RemoteConfig {
+                        name: "box".into(),
+                        ssh_args: Vec::new(),
+                        socket: Some(sock),
+                    }],
+                    broadcast_clients,
+                    Arc::new(crate::clock::SystemClock),
+                );
+
+                let accept = async || {
+                    let (stream, _) = listener.accept().await.expect("accept control connection");
+                    let mut framed = Framed::new(stream, length_delimited_codec());
+                    framed.send(welcome()).await.expect("send Welcome");
+                    (tokio::time::Instant::now(), framed)
+                };
+
+                // Stays connected well past the interval, then drops: the
+                // worker reconnects right away.
+                let (_, first) = accept().await;
+                tokio::time::sleep(RECONNECT_INTERVAL * 6).await;
+                drop(first);
+                let dropped = tokio::time::Instant::now();
+                let (second_at, second) = accept().await;
+                assert!(
+                    second_at - dropped < RECONNECT_INTERVAL,
+                    "reconnect after a long-lived connection should be immediate, took {:?}",
+                    second_at - dropped
+                );
+
+                // Drops immediately: the next attempt waits for the interval
+                // since this attempt started.
+                drop(second);
+                let (third_at, _third) = accept().await;
+                assert!(
+                    third_at - second_at >= RECONNECT_INTERVAL - std::time::Duration::from_millis(100),
+                    "a quickly failing connection should be retried at most every {RECONNECT_INTERVAL:?}, took {:?}",
+                    third_at - second_at
+                );
+            })
+            .await;
+    }
 }
