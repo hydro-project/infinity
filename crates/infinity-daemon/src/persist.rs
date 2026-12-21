@@ -47,6 +47,8 @@ pub const THREAD_VIEWS_VERSION: u32 = 1;
 pub const THREAD_STATE_VERSION: u32 = 1;
 /// Current format version of the session index (`sessions.json`).
 pub const SESSIONS_VERSION: u32 = 1;
+/// Current format version of the favorite models list (`favorite_models.json`).
+pub const FAVORITE_MODELS_VERSION: u32 = 1;
 
 /// Errors from reading or writing persisted state.
 #[derive(Debug)]

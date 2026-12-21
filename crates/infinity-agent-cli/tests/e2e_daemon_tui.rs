@@ -48,7 +48,7 @@ struct E2eHarness {
     /// The `run_client` task (the TUI client loop).
     client: tokio::task::JoinHandle<Result<(), BoxError>>,
     /// Keeps the daemon state dir alive for the duration of the test.
-    _state_dir: tempfile::TempDir,
+    state_dir: tempfile::TempDir,
     /// The working directory sessions are created in. Tests may drop config
     /// (e.g. `.infinity/rap.json`) into it before the first input creates
     /// the session.
@@ -87,6 +87,19 @@ impl E2eHarness {
         providers: Vec<(String, Arc<dyn ModelProvider>)>,
     ) -> Self {
         let state_dir = tempfile::tempdir().expect("create state temp dir");
+        Self::spawn_in_state_dir(cols, rows, providers, state_dir).await
+    }
+
+    /// Like [`spawn_with_providers`](Self::spawn_with_providers) but on an
+    /// existing daemon state dir, e.g. one left behind by a previous harness
+    /// (see [`into_state_dir`](Self::into_state_dir)) to simulate a daemon
+    /// restart.
+    async fn spawn_in_state_dir(
+        cols: u16,
+        rows: u16,
+        providers: Vec<(String, Arc<dyn ModelProvider>)>,
+        state_dir: tempfile::TempDir,
+    ) -> Self {
         let cwd = tempfile::tempdir().expect("create cwd temp dir");
 
         let bridge = infinity_rap_bridge::RapCallbackBridge::bind()
@@ -134,7 +147,7 @@ impl E2eHarness {
             emu,
             event_tx,
             client,
-            _state_dir: state_dir,
+            state_dir,
             cwd,
         };
         harness.settle().await;
@@ -167,6 +180,13 @@ impl E2eHarness {
     fn screen(&self) -> String {
         let emu = self.emu.lock().expect("bug: emulator lock poisoned");
         render_screen(&**emu, false)
+    }
+
+    /// Shut down the TUI client and hand back the daemon state dir, so a
+    /// new harness can be started on it (simulating a daemon restart).
+    fn into_state_dir(self) -> tempfile::TempDir {
+        self.client.abort();
+        self.state_dir
     }
 }
 
@@ -399,9 +419,19 @@ async fn spawn_two_provider_harness(
     cols: u16,
     rows: u16,
 ) -> (E2eHarness, MockModelController, MockModelController) {
+    let state_dir = tempfile::tempdir().expect("create state temp dir");
+    spawn_two_provider_harness_in(cols, rows, state_dir).await
+}
+
+/// Like [`spawn_two_provider_harness`], on an existing daemon state dir.
+async fn spawn_two_provider_harness_in(
+    cols: u16,
+    rows: u16,
+    state_dir: tempfile::TempDir,
+) -> (E2eHarness, MockModelController, MockModelController) {
     let (model1, ctrl1) = mock_model();
     let (model2, ctrl2) = mock_model();
-    let harness = E2eHarness::spawn_with_providers(
+    let harness = E2eHarness::spawn_in_state_dir(
         cols,
         rows,
         vec![
@@ -432,6 +462,7 @@ async fn spawn_two_provider_harness(
                 )) as Arc<dyn ModelProvider>,
             ),
         ],
+        state_dir,
     )
     .await;
     (harness, ctrl1, ctrl2)
@@ -621,6 +652,66 @@ async fn switch_model_while_busy() {
             ctrl2.send_text("model two here");
             ctrl2.finish();
             h.settle().await;
+        })
+        .await;
+}
+
+/// Favoriting a model in the picker makes it the daemon's default: the
+/// picker lists it first with a star, the status line (no session yet)
+/// switches to it, and the next new session runs on it. The favorites are
+/// persisted by the daemon, so they survive a daemon restart.
+#[tokio::test(start_paused = true)]
+async fn favorite_model_becomes_default_and_persists() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (h, mut ctrl1, mut ctrl2) = spawn_two_provider_harness(80, 20).await;
+            assert!(
+                h.screen().contains("mock: Mock Model"),
+                "the first provider's model is the initial default:\n{}",
+                h.screen()
+            );
+
+            // Favorite the second model from the picker.
+            h.type_str("/model");
+            h.key(KeyCode::Enter);
+            h.settle().await;
+            h.key(KeyCode::Down);
+            h.key(KeyCode::Char('f'));
+            h.settle().await;
+            // The picker now lists the favorite first; the status line shows
+            // the new default for the (not yet created) session.
+            assert_screen!("e2e_favorite_picker", h.screen());
+
+            h.key(KeyCode::Esc);
+            h.settle().await;
+            assert_screen!("e2e_favorite_default_status", h.screen());
+
+            // A new session starts on the favorite.
+            h.type_str("hello");
+            h.key(KeyCode::Enter);
+            h.settle().await;
+            let req = next_request(&mut ctrl2).await;
+            assert!(
+                history_contains_user_text(&req, "hello"),
+                "the new session should run on the favorite model"
+            );
+            assert!(
+                ctrl1.try_next_request().is_none(),
+                "the non-favorite model must not receive the request"
+            );
+            ctrl2.send_text("hi from the favorite");
+            ctrl2.finish();
+            h.settle().await;
+
+            // Restart the daemon on the same state dir: the favorite is still
+            // the default and still listed first.
+            let state_dir = h.into_state_dir();
+            let (h, _ctrl1, _ctrl2) = spawn_two_provider_harness_in(80, 20, state_dir).await;
+            h.type_str("/model");
+            h.key(KeyCode::Enter);
+            h.settle().await;
+            assert_screen!("e2e_favorite_after_restart", h.screen());
         })
         .await;
 }

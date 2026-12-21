@@ -319,22 +319,13 @@ pub async fn handle_client_channels(
         let default_entry = mgr.catalog.default_entry();
         let _ = daemon_tx.send(DaemonMessage::Welcome {
             sessions: mgr.list_sessions(Some(daemon_tx.clone())).await,
-            available_models: mgr
-                .catalog
-                .models()
-                .iter()
-                .map(|m| infinity_protocol::ModelInfo {
-                    display_name: m.entry.display_name.clone(),
-                    provider_id: m.provider_id.clone(),
-                    model_id: m.entry.model_id.clone(),
-                    context_window: m.entry.context_window,
-                })
-                .collect(),
+            available_models: mgr.catalog.model_infos(),
             default_model_name: default_entry.display_name.clone(),
             default_context_window: default_entry.context_window,
-            provider_name: mgr.catalog.default_ref().provider_id.clone(),
+            provider_name: mgr.catalog.default_ref().provider_id,
             remotes,
             failed_providers: mgr.catalog.failed_providers().to_vec(),
+            favorite_models: mgr.catalog.favorites(),
         });
     }
 
@@ -403,7 +394,9 @@ pub async fn handle_client_channels(
                             remote_proxy_rx = None;
                             active_remote_name = None;
                         }
-                        ClientMessage::RequestMigrate { .. } | ClientMessage::ListDirectory { .. } => {
+                        ClientMessage::RequestMigrate { .. }
+                        | ClientMessage::ListDirectory { .. }
+                        | ClientMessage::SetFavoriteModels { .. } => {
                             // Always handled locally; fall through without tearing down proxy
                         }
                         _ => {
@@ -424,6 +417,12 @@ pub async fn handle_client_channels(
                                     mgr.remote_daemons.clone()
                                 };
                                 if let Some(rd) = rd {
+                                    // Without an explicit pick, prefer the first
+                                    // favorite that the remote offers.
+                                    let model = match model {
+                                        Some(model) => Some(model),
+                                        None => session_manager.lock().await.remote_default_model(&rname),
+                                    };
                                     match rd.open_raw_connection(&rname).await {
                                         Ok((tx, rx)) => {
                                             let _ = tx.send(ClientMessage::CreateSession { cwd, location: None, model, keeps_session_alive });
@@ -450,7 +449,7 @@ pub async fn handle_client_channels(
                                 let mut emit = async |msg: DaemonMessage| {
                                     let _ = daemon_tx.send(msg);
                                 };
-                                let model = model.unwrap_or_else(|| mgr.catalog.default_ref().clone());
+                                let model = model.unwrap_or_else(|| mgr.catalog.default_ref());
                                 match mgr.create_session(&cwd, model, &mut emit).await {
                                     Ok(sid) => {
                                         mgr.attach_client(&sid, client_tx.clone(), false, keeps_session_alive).await;
@@ -605,6 +604,18 @@ pub async fn handle_client_channels(
                             let _ = daemon_tx.send(DaemonMessage::Error {
                                 thread_id: Some(thread_id),
                                 text: format!("failed to switch model: {e}"),
+                            });
+                        }
+                    }
+                    ClientMessage::SetFavoriteModels { favorite_models } => {
+                        let mgr = session_manager.lock().await;
+                        // Broadcasts `FavoriteModelsUpdated` to every client,
+                        // including this one.
+                        if let Err(e) = mgr.set_favorite_models(favorite_models) {
+                            tracing::error!("failed to set favorite models: {e}");
+                            let _ = daemon_tx.send(DaemonMessage::Error {
+                                thread_id: None,
+                                text: format!("failed to save favorite models: {e}"),
                             });
                         }
                     }

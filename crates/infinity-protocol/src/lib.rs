@@ -285,6 +285,15 @@ pub enum ClientMessage {
         thread_id: ThreadRef,
         model: ModelRef,
     },
+    /// Replace the daemon's ordered list of favorite models. Favorites are
+    /// listed first (in this order) in model pickers, and the first favorite
+    /// that is available becomes the default model for new sessions. The
+    /// list is persisted by the (local) daemon and applies to model lists of
+    /// remote daemons too (models are matched by [`ModelRef`]). The daemon
+    /// broadcasts [`DaemonMessage::FavoriteModelsUpdated`] to every client.
+    SetFavoriteModels {
+        favorite_models: Vec<ModelRef>,
+    },
     /// Notify the daemon that a user choice was answered so it can be
     /// removed from the pending replay list.
     UserChoiceAnswered {
@@ -458,6 +467,21 @@ pub enum DaemonMessage {
         /// surface these so the user knows why models are missing.
         #[serde(default)]
         failed_providers: Vec<ProviderFailure>,
+        /// The user's favorite models, in order (see
+        /// [`ClientMessage::SetFavoriteModels`]). May reference models that
+        /// are currently unavailable; clients should skip those.
+        #[serde(default)]
+        favorite_models: Vec<ModelRef>,
+    },
+    /// Broadcast: the favorite models changed (see
+    /// [`ClientMessage::SetFavoriteModels`]). Carries the resulting default
+    /// model for new sessions, which is the first available favorite.
+    FavoriteModelsUpdated {
+        favorite_models: Vec<ModelRef>,
+        default_model_name: String,
+        default_context_window: usize,
+        /// Provider id of the default model.
+        provider_name: String,
     },
     /// Broadcast: one or more sessions were created or updated.
     SessionsUpdated {
@@ -563,6 +587,34 @@ pub struct ModelInfo {
     pub context_window: usize,
 }
 
+impl ModelInfo {
+    /// The globally unique reference to this model.
+    pub fn model_ref(&self) -> ModelRef {
+        ModelRef {
+            provider_id: self.provider_id.clone(),
+            model_id: self.model_id.clone(),
+        }
+    }
+
+    /// Whether this is the model referenced by `model`.
+    pub fn is(&self, model: &ModelRef) -> bool {
+        self.provider_id == model.provider_id && self.model_id == model.model_id
+    }
+}
+
+/// Order `models` for display: favorites first (in `favorites` order), then
+/// the remaining models in their original order. Favorites that are not in
+/// `models` are ignored.
+pub fn sort_by_favorites(models: &mut [ModelInfo], favorites: &[ModelRef]) {
+    // Stable sort: non-favorites keep their relative order.
+    models.sort_by_key(|m| {
+        favorites
+            .iter()
+            .position(|f| m.is(f))
+            .unwrap_or(favorites.len())
+    });
+}
+
 /// A configured model provider that is unavailable because it failed to
 /// start (or to list its models) when the daemon booted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -608,6 +660,33 @@ pub struct RemoteInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn info(provider_id: &str, model_id: &str) -> ModelInfo {
+        ModelInfo {
+            display_name: model_id.to_owned(),
+            provider_id: provider_id.to_owned(),
+            model_id: model_id.to_owned(),
+            context_window: 0,
+        }
+    }
+
+    #[test]
+    fn sort_by_favorites_puts_favorites_first_in_order() {
+        let mut models = vec![
+            info("p", "a"),
+            info("p", "b"),
+            info("q", "c"),
+            info("q", "d"),
+        ];
+        let favorites = vec![
+            info("q", "d").model_ref(),
+            info("gone", "x").model_ref(),
+            info("p", "b").model_ref(),
+        ];
+        sort_by_favorites(&mut models, &favorites);
+        let ids: Vec<&str> = models.iter().map(|m| m.model_id.as_str()).collect();
+        assert_eq!(ids, ["d", "b", "a", "c"]);
+    }
 
     #[test]
     fn thread_ref_parse_local() {

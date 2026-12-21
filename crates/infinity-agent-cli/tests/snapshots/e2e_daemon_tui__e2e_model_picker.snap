@@ -18,9 +18,9 @@ expression: h.screen()
 │from model one                                                                  │
 │                                                                                │
 │                                                                                │
-│────────────────────────────────────────────────────────────────────────────────│
-│ mock       Mock Model                 100k ctx                                 │
-│ mock2      Second Model               200k ctx                                 │
+│ f favorite · shift+↑↓ reorder ─────────────────────────────────────────────────│
+│   mock       Mock Model                 100k ctx                               │
+│   mock2      Second Model               200k ctx                               │
 │                                                                                │
 │↑↓ navigate  enter select  esc cancel              mock: Mock Model · 0% context│
 └────────────────────────────────────────────────────────────────────────────────┘

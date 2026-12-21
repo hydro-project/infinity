@@ -89,6 +89,16 @@ pub struct ModelSwitched {
     pub context_window: usize,
 }
 
+/// The daemon's favorite models changed (see
+/// [`infinity_protocol::DaemonMessage::FavoriteModelsUpdated`]), along with
+/// the resulting default model for new sessions.
+pub struct FavoritesUpdated {
+    pub favorite_models: Vec<infinity_protocol::ModelRef>,
+    pub default_model_name: String,
+    pub default_provider_id: String,
+    pub default_context_window: usize,
+}
+
 /// Result of a SoftDetach attempt, sent back from daemon_client to terminal.
 pub enum DetachResult {
     /// Agent was idle — session already detached, proceed directly.
@@ -128,6 +138,12 @@ pub async fn run<T, E>(
     // Models offered by the local daemon. Used for the picker when no session
     // is loaded or the loaded session is local.
     available_models: Vec<crate::model_picker::ModelInfo>,
+    // The daemon's ordered favorite models (listed first in the picker); kept
+    // current via `favorites_updated_rx`.
+    initial_favorites: Vec<infinity_protocol::ModelRef>,
+    // Sends the new full favorites list when the user edits it in the picker.
+    favorites_tx: mpsc::UnboundedSender<Vec<infinity_protocol::ModelRef>>,
+    mut favorites_updated_rx: mpsc::UnboundedReceiver<FavoritesUpdated>,
     // Remotes (and their model lists) known at startup; kept current via
     // `remotes_updated_rx`.
     initial_remotes: Vec<infinity_protocol::RemoteInfo>,
@@ -185,6 +201,11 @@ where
     let mut choice_queue: VecDeque<PendingChoice> = VecDeque::new();
     let mut sessions = initial_sessions;
     let mut remotes = initial_remotes;
+    let mut favorites = initial_favorites;
+    // Whether the user picked a model explicitly. Until then, new sessions
+    // use the daemon's default (the first favorite), so the status line
+    // tracks that default while no session is loaded.
+    let mut model_picked = false;
     let mut mid_stream = false;
     let mut stream_start = true;
     let mut spinner_state: Option<SpinnerState> = None;
@@ -329,6 +350,29 @@ where
                 // Only affects which models the next `/model` picker lists;
                 // an already-open picker keeps its snapshot.
                 remotes = updated;
+            }
+
+            updated = favorites_updated_rx.recv() => {
+                let Some(updated) = updated else {
+                    viewport.print_line_above(Line::from(vec![
+                        Span::styled("Connection to daemon dropped unexpectedly, exiting", Style::default().fg(Color::Red)),
+                    ]))?;
+
+                    tracing::error!("Favorites-updated channel closed, exiting");
+                    cleanup(viewport.term_mut())?;
+                    return Ok(true);
+                };
+                favorites = updated.favorite_models;
+                if let Some(picker) = model_picker.as_mut() {
+                    picker.set_favorites(favorites.clone());
+                }
+                // A new session would start on the (possibly new) default.
+                if thread_id.is_none() && !model_picked {
+                    model_name = updated.default_model_name;
+                    provider_id = updated.default_provider_id;
+                    context_window = updated.default_context_window;
+                }
+                draw_viewport(&mut viewport, &input, &session_picker, &model_picker, &quit_picker, &choice_picker, &ui_mode, spinner_state, &thinking_start, &model_name, &provider_id, total_tokens_used, context_window, &thread_buffers, &thinking_text_buffer, &tab_complete, &thread_id)?;
             }
 
             result = detach_result_rx.recv() => {
@@ -781,9 +825,14 @@ where
                                 UiMode::ModelPicker => {
                                     if let Some(ref mut picker) = model_picker {
                                         picker.handle_keystroke(key);
+                                        if let Some(changed) = picker.take_favorites_change() {
+                                            favorites = changed.clone();
+                                            let _ = favorites_tx.send(changed);
+                                        }
                                         if let Some(result) = picker.take_result() {
                                             match result {
                                                 ModelPickerResult::Selected(entry) => {
+                                                    model_picked = true;
                                                     model_name = entry.display_name.clone();
                                                     provider_id = entry.provider_id.clone();
                                                     context_window = entry.context_window;
@@ -989,7 +1038,7 @@ where
                                                     None => available_models.clone(),
                                                 };
                                                 if !models.is_empty() {
-                                                    model_picker = Some(ModelPicker::new(models));
+                                                    model_picker = Some(ModelPicker::new(models, favorites.clone()));
                                                     ui_mode = UiMode::ModelPicker;
                                                 }
                                             }
@@ -1126,6 +1175,11 @@ fn show_help<T: TermOut>(viewport: &mut InlineViewport<T>) -> Result<(), BoxErro
         "    Ctrl+S             Stop agent",
         "    Ctrl+H             Show this help",
         "    Enter              Send message",
+        "",
+        "  Model Picker",
+        "    f                  Toggle favorite",
+        "    Shift+Up / Down    Reorder favorites",
+        "    (the first favorite is the default)",
         "",
         "  Editing",
         "    Alt+Enter/Ctrl+J   Insert newline",
@@ -1378,9 +1432,16 @@ fn draw_viewport<T: TermOut>(
             }
         }
 
-        // Border
+        // Border (titled with the favorites key hint in the model picker)
         if show_border {
-            frame.render_widget(Block::default().borders(Borders::TOP), areas[idx]);
+            let mut border = Block::default().borders(Borders::TOP);
+            if matches!(ui_mode, UiMode::ModelPicker) {
+                border = border.title(Span::styled(
+                    crate::model_picker::FAVORITES_HINT,
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            frame.render_widget(border, areas[idx]);
             idx += 1;
         }
 

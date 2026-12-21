@@ -26,9 +26,9 @@ expression: h.screen_with_scrollback()
 │scroll line 04                                                                  │
 │scroll line 05                                                                  │
 │                                                                                │
-│────────────────────────────────────────────────────────────────────────────────│
-│ mock       Mock Model                 100k ctx                                 │
-│ mock       Mock Mini                   32k ctx                                 │
+│ f favorite · shift+↑↓ reorder ─────────────────────────────────────────────────│
+│   mock       Mock Model                 100k ctx                               │
+│   mock       Mock Mini                   32k ctx                               │
 │                                                                                │
 │↑↓ navigate  enter select  esc cancel              mock: mock-model · 0% context│
 └────────────────────────────────────────────────────────────────────────────────┘

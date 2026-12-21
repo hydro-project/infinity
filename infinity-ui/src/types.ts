@@ -45,6 +45,61 @@ export interface ModelRef {
   model_id: string;
 }
 
+/** Whether `a` and `b` reference the same model. */
+export function sameModel(a: ModelRef, b: ModelRef): boolean {
+  return a.provider_id === b.provider_id && a.model_id === b.model_id;
+}
+
+/**
+ * Order `models` for display: favorites first (in `favorites` order), then
+ * the remaining models in their original order. Favorites missing from
+ * `models` are ignored. Mirrors `infinity_protocol::sort_by_favorites`.
+ */
+export function sortByFavorites<M extends ModelRef>(
+  models: M[],
+  favorites: ModelRef[],
+): M[] {
+  const rank = (m: ModelRef) => {
+    const i = favorites.findIndex((f) => sameModel(f, m));
+    return i === -1 ? favorites.length : i;
+  };
+  // Array.prototype.sort is stable, so non-favorites keep their order.
+  return [...models].sort((a, b) => rank(a) - rank(b));
+}
+
+/** `favorites` with `model` added (at the end) or removed. */
+export function toggleFavorite(
+  favorites: ModelRef[],
+  model: ModelRef,
+): ModelRef[] {
+  const ref = { provider_id: model.provider_id, model_id: model.model_id };
+  return favorites.some((f) => sameModel(f, ref))
+    ? favorites.filter((f) => !sameModel(f, ref))
+    : [...favorites, ref];
+}
+
+/**
+ * `favorites` with the favorites in `reordered` rearranged into that order.
+ * `reordered` is a permutation of some of the favorites (e.g. the displayed
+ * ones after a drag): they are written back into the positions they occupied,
+ * so favorites not in `reordered` (e.g. from an unavailable provider) keep
+ * their positions.
+ */
+export function reorderFavorites(
+  favorites: ModelRef[],
+  reordered: ModelRef[],
+): ModelRef[] {
+  const slots = favorites
+    .map((f, i) => [f, i] as const)
+    .filter(([f]) => reordered.some((r) => sameModel(r, f)))
+    .map(([, i]) => i);
+  const next = [...favorites];
+  slots.forEach((slot, k) => {
+    next[slot] = reordered[k];
+  });
+  return next;
+}
+
 /**
  * Connection state of a configured remote daemon. Serialized as an
  * externally-tagged Rust enum (like `DaemonMessage`).
@@ -128,6 +183,16 @@ export type DaemonMessage =
         provider_name: string;
         remotes: RemoteInfo[];
         failed_providers?: ProviderFailure[];
+        /** Ordered favorites; may include currently unavailable models. */
+        favorite_models?: ModelRef[];
+      };
+    }
+  | {
+      FavoriteModelsUpdated: {
+        favorite_models: ModelRef[];
+        default_model_name: string;
+        default_context_window: number;
+        provider_name: string;
       };
     }
   | {
@@ -238,6 +303,7 @@ export type ClientMessage =
   | { ShutdownSession: { root_thread_id: string } }
   | { LoadSession: { target_session_id: string } }
   | { SwitchModel: { thread_id: string; model: ModelRef } }
+  | { SetFavoriteModels: { favorite_models: ModelRef[] } }
   | { UserChoiceAnswered: { choice_id: string; selected: number } }
   | { TriggerCompaction: { root_thread_id: string } }
   | {

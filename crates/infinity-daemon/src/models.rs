@@ -13,8 +13,8 @@
 
 use infinity_agent_core::ThreadId;
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use infinity_protocol::{ModelRef, ProviderFailure};
@@ -56,7 +56,8 @@ pub struct ProviderConfig {
 ///
 /// Stored as a `Vec` of `(id, config)` pairs because the JSON object's
 /// insertion order is significant — providers are registered in config
-/// order, and the first model of the first provider is the global default.
+/// order, and the first model of the first provider is the global default
+/// unless a favorite model is set (see [`ModelCatalog::default_ref`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ProvidersConfig {
     pub providers: Vec<(String, ProviderConfig)>,
@@ -299,17 +300,37 @@ pub struct ModelCatalog {
     providers: HashMap<String, Arc<dyn ModelProvider>>,
     /// Flattened list of all available models, in registration order.
     models: Vec<CatalogModel>,
-    /// The global default model, used for any thread without a selected model.
-    default: ModelRef,
+    /// The fallback default model (the first model of the first provider),
+    /// used when no favorite is available.
+    fallback_default: ModelRef,
     /// Configured providers that are unavailable (failed to start or to
     /// list their models), in registration order.
     failed_providers: Vec<ProviderFailure>,
+    /// The user's ordered favorite models (see [`Self::set_favorites`]).
+    favorites: Mutex<Favorites>,
+}
+
+/// The ordered favorite models and where they are persisted.
+#[derive(Default)]
+struct Favorites {
+    models: Vec<ModelRef>,
+    /// File the favorites are persisted to; `None` keeps them in memory only.
+    path: Option<PathBuf>,
+}
+
+/// On-disk format of the favorites file (`favorite_models.json`).
+#[derive(Serialize, Deserialize)]
+struct FavoritesFile {
+    /// Format version (see [`crate::persist::FAVORITE_MODELS_VERSION`]).
+    version: u32,
+    favorite_models: Vec<ModelRef>,
 }
 
 impl ModelCatalog {
     /// Build a catalog from `(provider_id, provider)` pairs (in registration
     /// order). Provider ids must be stable, unique, and non-empty. The first
-    /// model of the first provider becomes the global default.
+    /// model of the first provider is the global default until a favorite
+    /// is set (see [`Self::default_ref`]).
     ///
     /// `failed_providers` lists providers that already failed before reaching
     /// the catalog (e.g. their process failed to spawn). A provider whose
@@ -365,7 +386,7 @@ impl ModelCatalog {
             }
             return Err(msg.into());
         };
-        let default = ModelRef {
+        let fallback_default = ModelRef {
             provider_id: first.provider_id.clone(),
             model_id: first.entry.model_id.clone(),
         };
@@ -373,9 +394,87 @@ impl ModelCatalog {
         Ok(Self {
             providers: provider_map,
             models,
-            default,
+            fallback_default,
             failed_providers,
+            favorites: Mutex::new(Favorites::default()),
         })
+    }
+
+    /// Load the favorite models persisted at `path` (if it exists) and
+    /// persist future changes there.
+    ///
+    /// A missing file means no favorites. An unreadable or corrupt file is
+    /// an error rather than being silently replaced, so the user's list is
+    /// not lost.
+    pub fn load_favorites(&self, path: PathBuf) -> Result<(), BoxError> {
+        let models = match crate::persist::read_versioned_json(
+            &path,
+            crate::persist::FAVORITE_MODELS_VERSION,
+        )? {
+            Some((_version, value)) => {
+                serde_json::from_value::<FavoritesFile>(value)
+                    .map_err(|e| format!("failed to parse {}: {e}", path.display()))?
+                    .favorite_models
+            }
+            None => Vec::new(),
+        };
+        *self
+            .favorites
+            .lock()
+            .expect("bug: favorites mutex poisoned") = Favorites {
+            models,
+            path: Some(path),
+        };
+        Ok(())
+    }
+
+    /// The user's favorite models, in order. May include models that are
+    /// not currently in the catalog (e.g. from a provider that failed to
+    /// start, or from a remote daemon).
+    pub fn favorites(&self) -> Vec<ModelRef> {
+        self.favorites
+            .lock()
+            .expect("bug: favorites mutex poisoned")
+            .models
+            .clone()
+    }
+
+    /// Replace the favorite models (duplicates are dropped, keeping the
+    /// first occurrence) and persist them. Returns the stored list.
+    pub fn set_favorites(&self, models: Vec<ModelRef>) -> Result<Vec<ModelRef>, BoxError> {
+        let mut deduped: Vec<ModelRef> = Vec::with_capacity(models.len());
+        for model in models {
+            if !deduped.contains(&model) {
+                deduped.push(model);
+            }
+        }
+        let mut favorites = self
+            .favorites
+            .lock()
+            .expect("bug: favorites mutex poisoned");
+        if let Some(path) = &favorites.path {
+            crate::persist::write_json_atomic(
+                path,
+                &FavoritesFile {
+                    version: crate::persist::FAVORITE_MODELS_VERSION,
+                    favorite_models: deduped.clone(),
+                },
+            )?;
+        }
+        favorites.models = deduped.clone();
+        Ok(deduped)
+    }
+
+    /// The first favorite available in `models`, if any — the default model
+    /// for new sessions on a daemon offering `models` (e.g. a remote).
+    pub fn first_favorite_in(&self, models: &[infinity_protocol::ModelInfo]) -> Option<ModelRef> {
+        self.favorites
+            .lock()
+            .expect("bug: favorites mutex poisoned")
+            .models
+            .iter()
+            .find(|f| models.iter().any(|m| m.is(f)))
+            .cloned()
     }
 
     /// Configured providers that are unavailable (failed to start or to
@@ -389,15 +488,37 @@ impl ModelCatalog {
         &self.models
     }
 
-    /// The global default model.
-    pub fn default_ref(&self) -> &ModelRef {
-        &self.default
+    /// The global default model: the first favorite that is available, or
+    /// else the first model of the first provider.
+    pub fn default_ref(&self) -> ModelRef {
+        self.favorites
+            .lock()
+            .expect("bug: favorites mutex poisoned")
+            .models
+            .iter()
+            .find(|f| self.find(f).is_some())
+            .cloned()
+            .unwrap_or_else(|| self.fallback_default.clone())
     }
 
     /// The entry for the global default model.
     pub fn default_entry(&self) -> &ModelEntry {
-        self.find(&self.default)
+        self.find(&self.default_ref())
             .expect("bug: default model missing from catalog")
+    }
+
+    /// All available models as protocol [`ModelInfo`](infinity_protocol::ModelInfo)s,
+    /// in registration order.
+    pub fn model_infos(&self) -> Vec<infinity_protocol::ModelInfo> {
+        self.models
+            .iter()
+            .map(|m| infinity_protocol::ModelInfo {
+                display_name: m.entry.display_name.clone(),
+                provider_id: m.provider_id.clone(),
+                model_id: m.entry.model_id.clone(),
+                context_window: m.entry.context_window,
+            })
+            .collect()
     }
 
     /// Look up a model's entry by reference.
@@ -421,10 +542,11 @@ impl ModelCatalog {
         if let Some(entry) = self.find(selected) {
             return (selected.clone(), entry, false);
         }
+        let default = self.default_ref();
         let entry = self
-            .find(&self.default)
+            .find(&default)
             .expect("bug: default model missing from catalog");
-        (self.default.clone(), entry, true)
+        (default, entry, true)
     }
 }
 
@@ -536,6 +658,129 @@ mod tests {
             .collect();
         assert_eq!(failed, ["unspawned", "broken"]);
         assert!(catalog.failed_providers()[1].error.contains("boom"));
+    }
+
+    fn model_ref(provider_id: &str, model_id: &str) -> ModelRef {
+        ModelRef {
+            provider_id: provider_id.to_owned(),
+            model_id: model_id.to_owned(),
+        }
+    }
+
+    async fn two_provider_catalog() -> ModelCatalog {
+        ModelCatalog::new(
+            vec![
+                (
+                    "p1".to_owned(),
+                    Arc::new(StaticProvider(Ok(vec![entry("a"), entry("b")]))) as _,
+                ),
+                (
+                    "p2".to_owned(),
+                    Arc::new(StaticProvider(Ok(vec![entry("c")]))) as _,
+                ),
+            ],
+            Vec::new(),
+        )
+        .await
+        .expect("build catalog")
+    }
+
+    #[tokio::test]
+    async fn default_is_first_available_favorite() {
+        let catalog = two_provider_catalog().await;
+        assert_eq!(catalog.default_ref(), model_ref("p1", "a"));
+
+        // Unavailable favorites are skipped; duplicates are dropped.
+        let stored = catalog
+            .set_favorites(vec![
+                model_ref("gone", "x"),
+                model_ref("p2", "c"),
+                model_ref("p1", "b"),
+                model_ref("p2", "c"),
+            ])
+            .expect("set favorites");
+        assert_eq!(
+            stored,
+            [
+                model_ref("gone", "x"),
+                model_ref("p2", "c"),
+                model_ref("p1", "b")
+            ]
+        );
+        assert_eq!(catalog.default_ref(), model_ref("p2", "c"));
+        assert_eq!(catalog.default_entry().model_id, "c");
+
+        // A stale selection falls back to the favorites-based default.
+        let (resolved, _, fell_back) = catalog.resolve(&model_ref("gone", "y"));
+        assert!(fell_back);
+        assert_eq!(resolved, model_ref("p2", "c"));
+
+        // Clearing the favorites restores the first model of the first provider.
+        catalog.set_favorites(Vec::new()).expect("clear favorites");
+        assert_eq!(catalog.default_ref(), model_ref("p1", "a"));
+    }
+
+    #[tokio::test]
+    async fn first_favorite_in_matches_other_model_lists() {
+        let catalog = two_provider_catalog().await;
+        catalog
+            .set_favorites(vec![model_ref("p1", "b"), model_ref("remote", "r")])
+            .expect("set favorites");
+        let info = |provider_id: &str, model_id: &str| infinity_protocol::ModelInfo {
+            display_name: model_id.to_owned(),
+            provider_id: provider_id.to_owned(),
+            model_id: model_id.to_owned(),
+            context_window: 0,
+        };
+        assert_eq!(
+            catalog.first_favorite_in(&[info("remote", "q"), info("remote", "r")]),
+            Some(model_ref("remote", "r"))
+        );
+        assert_eq!(catalog.first_favorite_in(&[info("remote", "q")]), None);
+    }
+
+    #[tokio::test]
+    async fn favorites_persist_across_catalogs() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = dir.path().join("favorite_models.json");
+
+        let catalog = two_provider_catalog().await;
+        catalog
+            .load_favorites(path.clone())
+            .expect("missing favorites file loads as empty");
+        assert!(catalog.favorites().is_empty());
+        catalog
+            .set_favorites(vec![model_ref("p2", "c"), model_ref("p1", "a")])
+            .expect("set favorites");
+
+        let reloaded = two_provider_catalog().await;
+        reloaded.load_favorites(path).expect("load favorites");
+        assert_eq!(
+            reloaded.favorites(),
+            [model_ref("p2", "c"), model_ref("p1", "a")]
+        );
+        assert_eq!(reloaded.default_ref(), model_ref("p2", "c"));
+    }
+
+    #[tokio::test]
+    async fn unreadable_favorites_file_is_not_overwritten() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let path = dir.path().join("favorite_models.json");
+        let catalog = two_provider_catalog().await;
+
+        std::fs::write(&path, "not json").expect("write favorites");
+        assert!(catalog.load_favorites(path.clone()).is_err());
+
+        // A failed load leaves favorites in memory only, so the user's file
+        // is kept for inspection rather than silently replaced.
+        catalog
+            .set_favorites(vec![model_ref("p1", "b")])
+            .expect("set favorites");
+        assert_eq!(catalog.default_ref(), model_ref("p1", "b"));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read favorites"),
+            "not json"
+        );
     }
 
     #[tokio::test]
