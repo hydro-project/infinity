@@ -22,6 +22,105 @@ pub enum SpawnContext {
     Fresh,
 }
 
+/// What a spawned child thread is for. Recorded on the child and consulted
+/// when its reports come back (see `prepare_input`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnKind {
+    /// An ordinary child (`spawn_thread`).
+    Child,
+    /// Processes one subscription event on behalf of the subscribing parent.
+    SubscriptionEvent,
+    /// Summarizes the parent's history; its close report is applied as a
+    /// compaction.
+    Compaction,
+}
+
+/// Everything that defines a child thread, handed to
+/// [`ConversationStore::spawn_thread`] in one piece so the store can create
+/// the child *completely* before it becomes reachable.
+///
+/// The spawn is identified by `(parent_thread_id, spawn_key)`. A store must
+/// treat a second spawn with the same identity as the same spawn and return
+/// the existing child, so that re-executing the spawning call — after a
+/// crash, or a redelivered dispatch — can never create a duplicate.
+pub struct ThreadSpawn {
+    pub parent_thread_id: ThreadId,
+    /// The parent's tool call the child is attached to: the child's reports
+    /// are delivered as results of this call. For a `spawn_thread` child it
+    /// is the spawn call; for a subscription-event child, the subscription
+    /// call (shared by every event child of that subscription).
+    pub spawn_tool_call_id: ToolCallId,
+    /// Identifies this spawn for idempotency. Defaults to
+    /// `spawn_tool_call_id`; a subscription-event child uses the event's
+    /// dedup id instead, since one subscription call spawns many children.
+    pub spawn_key: String,
+    pub kind: SpawnKind,
+    pub context: SpawnContext,
+    /// Builds the child's own first history entries (its copy of the spawn
+    /// call, and anything else it needs past the inheritance cutoff) from
+    /// the id the store chose for it. Written as part of creating the child,
+    /// before it is linked into the hierarchy, so a child that is reachable
+    /// always has its seed.
+    pub seed: SeedFn,
+}
+
+/// Builds a child's seed history from its id (see [`ThreadSpawn::seed`]).
+pub type SeedFn = Box<dyn FnOnce(&ThreadId<str>) -> Vec<(InfinityMessage, Option<String>)> + Send>;
+
+impl ThreadSpawn {
+    /// A spawn with an empty seed; add one with [`with_seed`](Self::with_seed)
+    /// or [`with_seed_fn`](Self::with_seed_fn).
+    pub fn new(
+        parent_thread_id: &ThreadId<str>,
+        spawn_tool_call_id: &ToolCallId<str>,
+        kind: SpawnKind,
+        context: SpawnContext,
+    ) -> Self {
+        Self {
+            parent_thread_id: parent_thread_id.to_owned(),
+            spawn_tool_call_id: spawn_tool_call_id.to_owned(),
+            spawn_key: spawn_tool_call_id.as_str().to_owned(),
+            kind,
+            context,
+            seed: Box::new(|_| Vec::new()),
+        }
+    }
+
+    /// Identify the spawn by `key` instead of the parent's tool call id (see
+    /// [`ThreadSpawn::spawn_key`]).
+    pub fn with_spawn_key(mut self, key: impl Into<String>) -> Self {
+        self.spawn_key = key.into();
+        self
+    }
+
+    /// Set a seed history that does not depend on the child's id.
+    pub fn with_seed(self, seed: Vec<(InfinityMessage, Option<String>)>) -> Self {
+        self.with_seed_fn(move |_| seed)
+    }
+
+    /// Set the seed history as a function of the child's id (for seeds that
+    /// mention it, like the thread stack in a child's instructions).
+    pub fn with_seed_fn(
+        mut self,
+        seed: impl FnOnce(&ThreadId<str>) -> Vec<(InfinityMessage, Option<String>)> + Send + 'static,
+    ) -> Self {
+        self.seed = Box::new(seed);
+        self
+    }
+}
+
+impl std::fmt::Debug for ThreadSpawn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThreadSpawn")
+            .field("parent_thread_id", &self.parent_thread_id)
+            .field("spawn_tool_call_id", &self.spawn_tool_call_id)
+            .field("spawn_key", &self.spawn_key)
+            .field("kind", &self.kind)
+            .field("context", &self.context)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A thread's history as the model sees it, with its bookkeeping (see
 /// [`ConversationStore::load_history_view`]).
 #[derive(Debug, Clone)]
@@ -246,13 +345,17 @@ pub trait ConversationStore: Send + Sync + Clone {
         message_id: &str,
     ) -> Result<bool, Self::Error>;
 
-    async fn spawn_thread(
-        &self,
-        parent_thread_id: &ThreadId<str>,
-        spawn_tool_call_id: &ToolCallId<str>,
-        is_for_subscription_event: bool,
-        context: SpawnContext,
-    ) -> Result<ThreadId, Self::Error>;
+    /// Create a child thread, or return the one an identical spawn already
+    /// created (see [`ThreadSpawn`]).
+    ///
+    /// Implementations must make the child **complete before it is
+    /// reachable**: write its metadata and its `seed` history first, and
+    /// only then link it into the parent's children. A thread is loaded by
+    /// walking the hierarchy from the roots, so a crash before the link
+    /// leaves an unreferenced, never-loaded orphan — never a reachable child
+    /// missing its seed, and never a child the parent's hierarchy does not
+    /// know about.
+    async fn spawn_thread(&self, spawn: ThreadSpawn) -> Result<ThreadId, Self::Error>;
 
     async fn is_thread_closed(&self, thread_id: &ThreadId<str>) -> Result<bool, Self::Error>;
 
@@ -283,9 +386,7 @@ pub trait ConversationStore: Send + Sync + Clone {
 
     // ── Compaction support ──
 
-    async fn mark_thread_as_compaction(&self, thread_id: &ThreadId<str>)
-    -> Result<(), Self::Error>;
-
+    /// Whether `thread_id` was spawned with [`SpawnKind::Compaction`].
     async fn is_compaction_thread(&self, thread_id: &ThreadId<str>) -> Result<bool, Self::Error>;
 
     async fn get_thread_spawn_order(

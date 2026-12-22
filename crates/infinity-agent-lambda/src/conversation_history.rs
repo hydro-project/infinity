@@ -8,7 +8,7 @@ use aws_types::region::Region;
 use infinity_agent_core::ThreadId;
 use infinity_agent_core::message::InfinityMessage;
 use infinity_agent_core::stores::CompactionSummary;
-use infinity_agent_core::traits::{ConversationStore, SpawnContext};
+use infinity_agent_core::traits::{ConversationStore, SpawnContext, SpawnKind, ThreadSpawn};
 use infinity_provider_protocol::message::Message;
 use lambda_runtime::Error;
 use sqlx::{Pool, Postgres, Row, postgres::PgConnectOptions};
@@ -166,6 +166,15 @@ impl DsqlConversationStore {
         .execute(&pool)
         .await
         .map_err(|e| Error::from(format!("Failed to add fresh_context column: {}", e)))?;
+
+        // The spawn's identity (see `ThreadSpawn::spawn_key`): a repeated
+        // spawn under the same parent resolves to the existing row.
+        sqlx::query(
+            r#"ALTER TABLE thread_hierarchy ADD COLUMN IF NOT EXISTS spawn_key VARCHAR(255)"#,
+        )
+        .execute(&pool)
+        .await
+        .map_err(|e| Error::from(format!("Failed to add spawn_key column: {}", e)))?;
 
         sqlx::query(
             r#"CREATE TABLE IF NOT EXISTS compaction_summaries (
@@ -354,16 +363,23 @@ impl ConversationStore for DsqlConversationStore {
         .map_err(|e| DsqlError(format!("Failed to check processed message id: {e}")))
     }
 
-    async fn spawn_thread(
-        &self,
-        parent_thread_id: &ThreadId<str>,
-        spawn_tool_call_id: &rap_protocol::ToolCallId<str>,
-        is_for_subscription_event: bool,
-        context: SpawnContext,
-    ) -> Result<ThreadId, DsqlError> {
+    async fn spawn_thread(&self, spawn: ThreadSpawn) -> Result<ThreadId, DsqlError> {
+        // Idempotency: a spawn that already happened resolves to its child.
+        let existing: Option<String> = sqlx::query_scalar(
+            r#"SELECT thread_id FROM thread_hierarchy WHERE parent_thread_id = $1 AND spawn_key = $2"#,
+        )
+        .bind(spawn.parent_thread_id.as_str())
+        .bind(&spawn.spawn_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| DsqlError(format!("Failed to look up existing spawn: {}", e)))?;
+        if let Some(existing) = existing {
+            return Ok(ThreadId::from(existing));
+        }
+
         let new_thread_id = ThreadId::from(uuid::Uuid::new_v4().to_string());
 
-        let (spawn_message_order, fresh_context) = match context {
+        let (spawn_message_order, fresh_context) = match spawn.context {
             SpawnContext::InheritUpTo(order) => (order as i64, false),
             SpawnContext::Fresh => (0, true),
         };
@@ -371,22 +387,31 @@ impl ConversationStore for DsqlConversationStore {
         let root_thread_id: String = sqlx::query_scalar(
             r#"SELECT root_thread_id FROM thread_hierarchy WHERE thread_id = $1"#,
         )
-        .bind(parent_thread_id.as_str())
+        .bind(spawn.parent_thread_id.as_str())
         .fetch_one(&self.pool)
         .await
         .map_err(|e| DsqlError(format!("Failed to find parent thread: {}", e)))?;
 
+        // Content before link: the seed rows first (keyed by an id nothing
+        // references yet), then the hierarchy row, which is what makes the
+        // child exist. A crash in between leaves unreferenced history rows
+        // that are never loaded, never a reachable child without its seed.
+        let seed = (spawn.seed)(&new_thread_id);
+        self.append_messages(&new_thread_id, seed).await?;
+
         sqlx::query(
-            r#"INSERT INTO thread_hierarchy (thread_id, parent_thread_id, root_thread_id, spawn_message_order, spawn_tool_call_id, is_subscription_event, fresh_context)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)"#,
+            r#"INSERT INTO thread_hierarchy (thread_id, parent_thread_id, root_thread_id, spawn_message_order, spawn_tool_call_id, is_subscription_event, fresh_context, is_compaction, spawn_key)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"#,
         )
         .bind(new_thread_id.as_str())
-        .bind(parent_thread_id.as_str())
+        .bind(spawn.parent_thread_id.as_str())
         .bind(&root_thread_id)
         .bind(spawn_message_order)
-        .bind(spawn_tool_call_id.as_str())
-        .bind(is_for_subscription_event)
+        .bind(spawn.spawn_tool_call_id.as_str())
+        .bind(spawn.kind == SpawnKind::SubscriptionEvent)
         .bind(fresh_context)
+        .bind(spawn.kind == SpawnKind::Compaction)
+        .bind(&spawn.spawn_key)
         .execute(&self.pool)
         .await
         .map_err(|e| DsqlError(format!("Failed to spawn thread: {}", e)))?;
@@ -556,15 +581,6 @@ impl ConversationStore for DsqlConversationStore {
                 .await
                 .map_err(|e| DsqlError(format!("Failed to check compaction thread: {}", e)))?;
         Ok(row.map(|(v,)| v).unwrap_or(false))
-    }
-
-    async fn mark_thread_as_compaction(&self, thread_id: &ThreadId<str>) -> Result<(), DsqlError> {
-        sqlx::query(r#"UPDATE thread_hierarchy SET is_compaction = TRUE WHERE thread_id = $1"#)
-            .bind(thread_id.as_str())
-            .execute(&self.pool)
-            .await
-            .map_err(|e| DsqlError(format!("Failed to mark compaction thread: {}", e)))?;
-        Ok(())
     }
 
     async fn get_thread_spawn_order(

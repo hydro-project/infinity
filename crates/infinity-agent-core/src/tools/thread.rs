@@ -7,7 +7,7 @@ use super::{Tool, ToolContext, send_tool_error, send_tool_result_text};
 use crate::message::{
     InfinityMessage, InputMessage, InputMessageContent, SyntheticKind, TaggedSyntheticKind,
 };
-use crate::traits::{ConversationStore, InputSender, SpawnContext};
+use crate::traits::{ConversationStore, InputSender, SpawnContext, SpawnKind, ThreadSpawn};
 use rap_client::http::HttpClient;
 use rap_client::notifier::RapNotifier;
 
@@ -79,7 +79,7 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M> for Spawn
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         // Spawn the child right *before* the spawn call and give the child
-        // its own copy of the call (seeded below), instead of letting the
+        // its own copy of the call (the seed below), instead of letting the
         // child see the parent's copy through its inherited slice. The child
         // then owns the call its seed instructions (and later parent
         // messages) resolve against, even after the parent's copy — or the
@@ -95,44 +95,19 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M> for Spawn
             ))
         };
 
-        let new_thread_id = match self
-            .conversation_store
-            .spawn_thread(&context.group_id, &id, false, spawn_context)
-            .await
-        {
-            Ok(id) => id,
-            Err(e) => {
-                tracing::error!("failed to spawn thread in conversation store: {e}");
-                return send_tool_error(
-                    context,
-                    &id,
-                    call_id,
-                    format!("failed to spawn thread: {e}"),
-                )
-                .await;
-            }
-        };
-
-        tracing::info!(
-            "Spawned new thread {} from parent {} (fresh_context: {})",
-            new_thread_id,
-            context.group_id,
-            fresh_context
-        );
-
         let instructions = args
             .get("instructions")
             .expect("bug: missing 'instructions' arg")
             .as_str()
             .expect("bug: 'instructions' arg is not a string");
 
-        // Write the child's own copy of the spawn call into its (so far
-        // empty) store, pairing with the instruction tool result sent below.
-        // Fresh threads need it because they inherit nothing; inherit
-        // threads because their cutoff excludes the parent's copy (see
-        // `spawn_context` above). The call is duplicated verbatim — same
-        // provider call_id and arguments — so the child's model-facing
-        // history is exactly what the provider originally emitted.
+        // The child's own copy of the spawn call, pairing with the
+        // instruction tool result sent below. Fresh threads need it because
+        // they inherit nothing; inherit threads because their cutoff excludes
+        // the parent's copy (see `spawn_context` above). The call is
+        // duplicated verbatim — same provider call_id and arguments — so the
+        // child's model-facing history is exactly what the provider
+        // originally emitted.
         let spawn_tool_call = InfinityMessage::ToolCall {
             call: infinity_provider_protocol::message::ToolCall {
                 id: id.as_str().to_owned(),
@@ -157,20 +132,38 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M> for Spawn
             ));
         }
         seed.push((spawn_tool_call, None));
-        if let Err(e) = self
+
+        // The store creates the child complete (seed included) before it
+        // becomes reachable, and returns the existing child if this call
+        // was already executed: re-dispatching the call can never spawn a
+        // second one.
+        let new_thread_id = match self
             .conversation_store
-            .append_messages(&new_thread_id, seed)
+            .spawn_thread(
+                ThreadSpawn::new(&context.group_id, &id, SpawnKind::Child, spawn_context)
+                    .with_seed(seed),
+            )
             .await
         {
-            tracing::error!("failed to seed child thread with spawn call: {e}");
-            return send_tool_error(
-                context,
-                &id,
-                call_id,
-                format!("failed to seed child thread: {e}"),
-            )
-            .await;
-        }
+            Ok(id) => id,
+            Err(e) => {
+                tracing::error!("failed to spawn thread in conversation store: {e}");
+                return send_tool_error(
+                    context,
+                    &id,
+                    call_id,
+                    format!("failed to spawn thread: {e}"),
+                )
+                .await;
+            }
+        };
+
+        tracing::info!(
+            "Spawned new thread {} from parent {} (fresh_context: {})",
+            new_thread_id,
+            context.group_id,
+            fresh_context
+        );
 
         // The system prompt carries no thread IDs (it must be identical for
         // every thread in a tree), so tell the child its full stack here.

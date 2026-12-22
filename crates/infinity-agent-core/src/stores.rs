@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::message::InfinityMessage;
 use crate::system::UserChoice;
-use crate::traits::{ConversationStore, SpawnContext, StateStore};
+use crate::traits::{ConversationStore, SpawnContext, SpawnKind, StateStore, ThreadSpawn};
 
 /// Error type for the in-memory stores. The operations themselves are
 /// infallible; this exists to satisfy the trait signatures.
@@ -52,6 +52,11 @@ pub struct ThreadInfo {
     /// Spawned with [`SpawnContext::Fresh`]: inherits no ancestor history.
     #[serde(default)]
     pub fresh_context: bool,
+    /// The spawn's identity (see [`ThreadSpawn::spawn_key`]); a repeated
+    /// spawn with the same key under the same parent resolves to this
+    /// thread. `None` for roots and for threads recorded before keys were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_key: Option<String>,
 }
 
 /// One compaction summary entry (public and serializable for the same
@@ -180,44 +185,69 @@ impl InMemoryConversationStore {
             .is_some()
     }
 
-    /// Spawn a child thread under `parent_thread_id` with a caller-chosen ID
-    /// (the trait-level [`spawn_thread`](ConversationStore::spawn_thread)
-    /// generates a UUID and delegates here). The spawn order — how much of
-    /// the parent's history the child inherits — is derived from `context`:
-    /// the given cutoff for [`SpawnContext::InheritUpTo`], and zero for
-    /// [`SpawnContext::Fresh`] (which additionally marks the thread as a
-    /// fresh-context boundary).
-    pub fn spawn_thread_with_id(
+    /// The child of `parent_thread_id` with the given spawn key, if any: the
+    /// thread a repeated spawn resolves to (see [`ThreadSpawn::spawn_key`]).
+    pub fn find_spawned_child(
         &self,
-        new_thread_id: &ThreadId<str>,
         parent_thread_id: &ThreadId<str>,
-        spawn_tool_call_id: &ToolCallId<str>,
-        is_for_subscription_event: bool,
-        context: SpawnContext,
-    ) {
-        let (spawn_message_order, fresh_context) = match context {
+        spawn_key: &str,
+    ) -> Option<ThreadId> {
+        self.threads
+            .lock()
+            .expect("bug: mutex poisoned")
+            .iter()
+            .find(|(_, info)| {
+                info.parent_thread_id.as_deref() == Some(parent_thread_id)
+                    && info.spawn_key.as_deref() == Some(spawn_key)
+            })
+            .map(|(id, _)| id.clone())
+    }
+
+    /// The [`ThreadInfo`] a child spawned by `spawn` under this store's view
+    /// of its parent would have (the trait-level
+    /// [`spawn_thread`](ConversationStore::spawn_thread) and embeddings that
+    /// layer persistence on top build the child from it). The spawn order —
+    /// how much of the parent's history the child inherits — is derived from
+    /// the context: the given cutoff for [`SpawnContext::InheritUpTo`], and
+    /// zero for [`SpawnContext::Fresh`] (which additionally marks the thread
+    /// as a fresh-context boundary).
+    pub fn spawned_thread_info(&self, spawn: &ThreadSpawn) -> ThreadInfo {
+        let (spawn_message_order, fresh_context) = match spawn.context {
             SpawnContext::InheritUpTo(order) => (order as i64, false),
             SpawnContext::Fresh => (0, true),
         };
-
-        let mut threads = self.threads.lock().expect("bug: mutex poisoned");
-        let root = threads
-            .get(parent_thread_id)
+        let root = self
+            .threads
+            .lock()
+            .expect("bug: mutex poisoned")
+            .get(&spawn.parent_thread_id)
             .map(|t| t.root_thread_id.clone())
-            .unwrap_or_else(|| parent_thread_id.to_owned());
-        threads.insert(
-            new_thread_id.to_owned(),
-            ThreadInfo {
-                parent_thread_id: Some(parent_thread_id.to_owned()),
-                root_thread_id: root,
-                spawn_message_order: Some(spawn_message_order),
-                spawn_tool_call_id: Some(spawn_tool_call_id.to_owned()),
-                closed: false,
-                is_subscription_event: is_for_subscription_event,
-                is_compaction: false,
-                fresh_context,
-            },
-        );
+            .unwrap_or_else(|| spawn.parent_thread_id.clone());
+        ThreadInfo {
+            parent_thread_id: Some(spawn.parent_thread_id.clone()),
+            root_thread_id: root,
+            spawn_message_order: Some(spawn_message_order),
+            spawn_tool_call_id: Some(spawn.spawn_tool_call_id.clone()),
+            closed: false,
+            is_subscription_event: spawn.kind == SpawnKind::SubscriptionEvent,
+            is_compaction: spawn.kind == SpawnKind::Compaction,
+            fresh_context,
+            spawn_key: Some(spawn.spawn_key.clone()),
+        }
+    }
+
+    /// Spawn a child thread with a caller-chosen ID (the trait-level
+    /// [`spawn_thread`](ConversationStore::spawn_thread) generates a UUID
+    /// and delegates here). The seed is written together with the child's
+    /// bookkeeping; in memory the two are one critical section, so the child
+    /// is never observable without its seed.
+    pub fn spawn_thread_with_id(&self, new_thread_id: &ThreadId<str>, spawn: ThreadSpawn) {
+        let info = self.spawned_thread_info(&spawn);
+        let seed = (spawn.seed)(new_thread_id);
+        let mut messages = self.messages.lock().expect("bug: mutex poisoned");
+        let mut threads = self.threads.lock().expect("bug: mutex poisoned");
+        messages.insert(new_thread_id.to_owned(), ThreadMessages::from_entries(seed));
+        threads.insert(new_thread_id.to_owned(), info);
     }
 }
 
@@ -238,6 +268,7 @@ impl ConversationStore for InMemoryConversationStore {
                 is_subscription_event: false,
                 is_compaction: false,
                 fresh_context: false,
+                spawn_key: None,
             });
         Ok(())
     }
@@ -293,21 +324,12 @@ impl ConversationStore for InMemoryConversationStore {
             .is_some_and(|t| t.ids.contains(message_id)))
     }
 
-    async fn spawn_thread(
-        &self,
-        parent_thread_id: &ThreadId<str>,
-        spawn_tool_call_id: &ToolCallId<str>,
-        is_for_subscription_event: bool,
-        context: SpawnContext,
-    ) -> Result<ThreadId, Self::Error> {
+    async fn spawn_thread(&self, spawn: ThreadSpawn) -> Result<ThreadId, Self::Error> {
+        if let Some(existing) = self.find_spawned_child(&spawn.parent_thread_id, &spawn.spawn_key) {
+            return Ok(existing);
+        }
         let new_id = ThreadId::from(uuid::Uuid::new_v4().to_string());
-        self.spawn_thread_with_id(
-            &new_id,
-            parent_thread_id,
-            spawn_tool_call_id,
-            is_for_subscription_event,
-            context,
-        );
+        self.spawn_thread_with_id(&new_id, spawn);
         Ok(new_id)
     }
 
@@ -376,17 +398,6 @@ impl ConversationStore for InMemoryConversationStore {
         }
         result.reverse();
         Ok(result)
-    }
-
-    async fn mark_thread_as_compaction(
-        &self,
-        thread_id: &ThreadId<str>,
-    ) -> Result<(), Self::Error> {
-        let mut threads = self.threads.lock().expect("bug: mutex poisoned");
-        if let Some(t) = threads.get_mut(thread_id) {
-            t.is_compaction = true;
-        }
-        Ok(())
     }
 
     async fn is_compaction_thread(&self, thread_id: &ThreadId<str>) -> Result<bool, Self::Error> {
@@ -620,7 +631,7 @@ impl StateStore for InMemoryStateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::traits::ConversationStore;
+    use crate::traits::{ConversationStore, SpawnKind, ThreadSpawn};
 
     fn user_msg(text: &str) -> InfinityMessage {
         InfinityMessage::User {
@@ -663,12 +674,12 @@ mod tests {
             .expect("append");
 
         let child = store
-            .spawn_thread(
+            .spawn_thread(ThreadSpawn::new(
                 ThreadId::from_ref("root"),
                 ToolCallId::from_ref("tc-fresh"),
-                false,
+                SpawnKind::Child,
                 SpawnContext::Fresh,
-            )
+            ))
             .await
             .expect("spawn fresh child");
         store
@@ -701,12 +712,12 @@ mod tests {
 
         // root → fresh child → normal grandchild
         let fresh = store
-            .spawn_thread(
+            .spawn_thread(ThreadSpawn::new(
                 ThreadId::from_ref("root"),
                 ToolCallId::from_ref("tc-fresh"),
-                false,
+                SpawnKind::Child,
                 SpawnContext::Fresh,
-            )
+            ))
             .await
             .expect("spawn fresh child");
         store
@@ -718,12 +729,12 @@ mod tests {
             .expect("append fresh");
 
         let grandchild = store
-            .spawn_thread(
+            .spawn_thread(ThreadSpawn::new(
                 &fresh,
                 ToolCallId::from_ref("tc-inherit"),
-                false,
+                SpawnKind::Child,
                 SpawnContext::InheritUpTo(1),
-            )
+            ))
             .await
             .expect("spawn grandchild");
         store
@@ -762,12 +773,12 @@ mod tests {
             .expect("append");
 
         let child = store
-            .spawn_thread(
+            .spawn_thread(ThreadSpawn::new(
                 ThreadId::from_ref("root"),
                 ToolCallId::from_ref("tc-1"),
-                false,
+                SpawnKind::Child,
                 SpawnContext::InheritUpTo(1),
-            )
+            ))
             .await
             .expect("spawn child");
         store
