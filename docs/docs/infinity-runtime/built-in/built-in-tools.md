@@ -21,7 +21,7 @@ All sleep tools are interruptible. If a user message or subscription event arriv
 
 ## Thread tools
 
-`spawn_thread` and `cancel_subscription` are [synchronous tools](../architecture.md#synchronous-tools-loop-back), which means that they execute inline and loop back into the completion rather than yielding. The other thread tools dispatch like ordinary tools, and their results are delivered back through the input queue.
+All thread tools dispatch like ordinary tools, and their results are delivered back through the input queue. `spawn_thread` and `cancel_subscription` are [uninterruptible](../architecture.md#uninterruptible-tools): a user message that arrives while one of them is pending waits for the result instead of settling the call as interrupted, so the parent always learns the id of a child it spawned.
 
 **`spawn_thread(instructions, child_of, fresh_context?)`**: Creates a child thread for parallel work. The child gets its own message group on the input queue, and inherits the parent's conversation history truncated at the spawn point. The required `child_of` argument is the caller's full thread stack (from the root to the current thread); the runtime will reject the call if it does not match, which stops a child thread that inherited the parent's plans from accidentally spawning the parent's threads. Passing `fresh_context: true` starts the child with an empty history instead, so it sees only the instructions. See [Threading](./threading.md).
 

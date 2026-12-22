@@ -166,6 +166,35 @@ impl Tool<ChannelSender> for AsyncTool {
     }
 }
 
+/// An uninterruptible tool whose result the test delivers by hand (like
+/// `AsyncTool`), so a test can inject other input while the call is pending.
+pub(crate) struct UninterruptibleTool;
+
+#[async_trait]
+impl Tool<ChannelSender> for UninterruptibleTool {
+    fn name(&self) -> &str {
+        "uninterruptible_tool"
+    }
+    fn description(&self) -> &str {
+        "uninterruptible"
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object","properties":{}})
+    }
+    async fn execute(
+        &self,
+        _: serde_json::Value,
+        _: rap_protocol::ToolCallId,
+        _: Option<rap_protocol::ProviderCallId>,
+        _: &ToolContext<ChannelSender>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(())
+    }
+    fn is_uninterruptible(&self) -> bool {
+        true
+    }
+}
+
 /// A tool whose dispatch always fails.
 pub(crate) struct FailingTool;
 
@@ -215,16 +244,32 @@ pub(crate) fn start_system_with(
     MockModelController,
     InMemoryConversationStore,
 ) {
-    let (model, ctrl) = model_source(entry);
     let conv = InMemoryConversationStore::new();
+    let (running, rx, ctrl) = start_system_on(conv.clone(), tools, entry, builtin_tools);
+    (running, rx, ctrl, conv)
+}
+
+/// Like [`start_system_with`], over an existing conversation store — a
+/// "restart" of a system whose threads are already persisted.
+pub(crate) fn start_system_on(
+    conv: InMemoryConversationStore,
+    tools: Vec<Box<dyn Tool<ChannelSender>>>,
+    entry: Option<ModelEntry>,
+    builtin_tools: bool,
+) -> (
+    RunningSystem<mpsc::UnboundedSender<Evt>>,
+    mpsc::UnboundedReceiver<Evt>,
+    MockModelController,
+) {
+    let (model, ctrl) = model_source(entry);
     let state = InMemoryStateStore::new();
-    let mut builder = AgentSystemBuilder::new_local(conv.clone(), state, model).tools(tools);
+    let mut builder = AgentSystemBuilder::new_local(conv, state, model).tools(tools);
     if !builtin_tools {
         builder = builder.without_builtin_tools();
     }
     let (tx, rx) = mpsc::unbounded_channel();
     let running = builder.start_with_observer(move |_thread_id| TestObserver { tx: tx.clone() });
-    (running, rx, ctrl, conv)
+    (running, rx, ctrl)
 }
 
 pub(crate) async fn next_evt(rx: &mut mpsc::UnboundedReceiver<Evt>) -> Evt {

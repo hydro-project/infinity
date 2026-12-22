@@ -3,7 +3,7 @@ use infinity_provider_protocol::message::{Text, ToolResult, ToolResultContent, U
 use rap_protocol::ThreadId;
 use tracing;
 
-use super::{Tool, ToolContext, send_tool_error};
+use super::{Tool, ToolContext, send_tool_error, send_tool_result_text};
 use crate::message::{
     InfinityMessage, InputMessage, InputMessageContent, SyntheticKind, TaggedSyntheticKind,
 };
@@ -50,25 +50,11 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M> for Spawn
 
     async fn execute(
         &self,
-        _args: serde_json::Value,
-        _id: rap_protocol::ToolCallId,
-        _call_id: Option<rap_protocol::ProviderCallId>,
-        _context: &ToolContext<M>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Ok(())
-    }
-
-    fn supports_sync(&self) -> bool {
-        true
-    }
-
-    async fn execute_synchronous(
-        &self,
-        args: &serde_json::Value,
-        id: &rap_protocol::ToolCallId<str>,
-        call_id: Option<&rap_protocol::ProviderCallId<str>>,
+        args: serde_json::Value,
+        id: rap_protocol::ToolCallId,
+        call_id: Option<rap_protocol::ProviderCallId>,
         context: &ToolContext<M>,
-    ) -> Option<ToolResult> {
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Validate child_of matches the actual thread stack
         let child_of: Vec<ThreadId> = args
             .get("child_of")
@@ -76,25 +62,17 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M> for Spawn
             .unwrap_or_default();
 
         if child_of != context.thread_stack {
-            return Some(ToolResult {
-                id: id.as_str().to_owned(),
-                call_id: call_id.map(|c| c.as_str().to_owned()),
-                content: vec![ToolResultContent::Text(Text {
-                    text: format!(
-                        "Error: child_of {:?} does not match the actual thread stack {:?}. You may be confused and think you are in the parent thread, but you are not. You are in thread {}. Do NOT spawn threads — focus on your assigned task.",
-                        child_of, context.thread_stack, context.group_id
-                    ),
-                })],
-            });
+            return send_tool_error(
+                context,
+                &id,
+                call_id,
+                format!(
+                    "child_of {:?} does not match the actual thread stack {:?}. You may be confused and think you are in the parent thread, but you are not. You are in thread {}. Do NOT spawn threads — focus on your assigned task.",
+                    child_of, context.thread_stack, context.group_id
+                ),
+            )
+            .await;
         }
-
-        let error_result = |text: String| {
-            Some(ToolResult {
-                id: id.as_str().to_owned(),
-                call_id: call_id.map(|c| c.as_str().to_owned()),
-                content: vec![ToolResultContent::Text(Text { text })],
-            })
-        };
 
         let fresh_context = args
             .get("fresh_context")
@@ -109,22 +87,29 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M> for Spawn
         let spawn_context = if fresh_context {
             SpawnContext::Fresh
         } else {
-            // spawn_thread only executes synchronously, and the runtime
-            // always provides the safe spawn point on that path.
+            // The step pipeline stamps the safe spawn point for every
+            // dispatch; at that point the call being dispatched is the
+            // (unanswered) history tail, so the point cuts right before it.
             SpawnContext::InheritUpTo(context.safe_spawn_point.expect(
-                "bug: spawn_thread executed without a safe spawn point in the tool context",
+                "bug: spawn_thread dispatched without a safe spawn point in the tool context",
             ))
         };
 
         let new_thread_id = match self
             .conversation_store
-            .spawn_thread(&context.group_id, id, false, spawn_context)
+            .spawn_thread(&context.group_id, &id, false, spawn_context)
             .await
         {
             Ok(id) => id,
             Err(e) => {
                 tracing::error!("failed to spawn thread in conversation store: {e}");
-                return error_result(format!("Error: failed to spawn thread: {e}"));
+                return send_tool_error(
+                    context,
+                    &id,
+                    call_id,
+                    format!("failed to spawn thread: {e}"),
+                )
+                .await;
             }
         };
 
@@ -151,7 +136,7 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M> for Spawn
         let spawn_tool_call = InfinityMessage::ToolCall {
             call: infinity_provider_protocol::message::ToolCall {
                 id: id.as_str().to_owned(),
-                call_id: call_id.map(|c| c.as_str().to_owned()),
+                call_id: call_id.as_ref().map(|c| c.as_str().to_owned()),
                 function: infinity_provider_protocol::message::ToolFunction {
                     name: "spawn_thread".to_owned(),
                     arguments: args.clone(),
@@ -178,7 +163,13 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M> for Spawn
             .await
         {
             tracing::error!("failed to seed child thread with spawn call: {e}");
-            return error_result(format!("Error: failed to seed child thread: {e}"));
+            return send_tool_error(
+                context,
+                &id,
+                call_id,
+                format!("failed to seed child thread: {e}"),
+            )
+            .await;
         }
 
         // The system prompt carries no thread IDs (it must be identical for
@@ -202,11 +193,26 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M> for Spawn
             )
         };
 
+        // The parent's result goes out first: like every tool result it
+        // travels through the input queue (the call is uninterruptible, so
+        // nothing settles it before this arrives), and the parent must learn
+        // about its child before the child starts producing anything.
+        send_tool_result_text(
+            context,
+            &id,
+            call_id.clone(),
+            format!(
+                "Child thread is successfully spawned and has ID: {}. You will be notified automatically when the child has anything to report. Make sure that you **do not** do the task assigned to the child thread.",
+                new_thread_id
+            ),
+        )
+        .await?;
+
         let child_result = InputMessage {
             content: InputMessageContent::User(UserContent::ToolResult(ToolResult {
                 id: id.as_str().to_owned(),
                 // Must match the seeded call's call_id (preserved above).
-                call_id: call_id.map(|c| c.as_str().to_owned()),
+                call_id: call_id.as_ref().map(|c| c.as_str().to_owned()),
                 content: vec![ToolResultContent::Text(Text {
                     text: child_instructions,
                 })],
@@ -222,18 +228,13 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M> for Spawn
             .message_sender
             .send_to_input_queue(child_result, id.as_str())
             .await
-            .expect("failed to send child thread message to input queue");
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+    }
 
-        Some(ToolResult {
-            id: id.as_str().to_owned(),
-            call_id: call_id.map(|c| c.as_str().to_owned()),
-            content: vec![ToolResultContent::Text(Text {
-                text: format!(
-                    "Child thread is successfully spawned and has ID: {}. You will be notified automatically when the child has anything to report. Make sure that you **do not** do the task assigned to the child thread.",
-                    new_thread_id
-                ),
-            })],
-        })
+    /// Spawning is a fact the parent must learn about: a user message typed
+    /// while the spawn is in flight must not settle the call as interrupted.
+    fn is_uninterruptible(&self) -> bool {
+        true
     }
 }
 

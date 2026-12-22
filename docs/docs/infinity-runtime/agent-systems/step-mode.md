@@ -88,16 +88,16 @@ for (thread_id, event) in collector.take() {
 # fn main() { infinity_mdtests::run(example()); }
 ```
 
-`inputs` is a `Vec<(InputMessage, String)>`, pairing each message with a stable dedup ID (on SQS, the message ID) so that redeliveries will be absorbed idempotently. The batch may span multiple threads, because an SQS FIFO delivery with a batch size above 1 can interleave several message groups (order is guaranteed only within a group). `step` partitions the batch by thread and runs the per-thread slices concurrently. Each slice loads its thread's history and dedup state from the stores, applies the deferral policy, prepares its inputs into history, runs at most one completion (with synchronous-tool loopback), syncs history durably, and dispatches at most one asynchronous tool call. Because nothing is cached between calls, the process is free to exit afterwards.
+`inputs` is a `Vec<(InputMessage, String)>`, pairing each message with a stable dedup ID (on SQS, the message ID) so that redeliveries will be absorbed idempotently. The batch may span multiple threads, because an SQS FIFO delivery with a batch size above 1 can interleave several message groups (order is guaranteed only within a group). `step` partitions the batch by thread and runs the per-thread slices concurrently. Each slice loads its thread's history and dedup state from the stores, applies the deferral policy, prepares its inputs into history, runs at most one completion, syncs history durably, and dispatches at most one tool call. Because nothing is cached between calls, the process is free to exit afterwards.
 
 The observer receives every event as it happens, tagged with the emitting thread. `EventCollector` buffers `(thread_id, event)` pairs for inspection after the slice, which suits a handler that turns each thread's output into a response message; see [Observers](./observers.md) for richer integrations. Each thread's `StepOutcome` reports what happened: `Skipped` means every input was absorbed during preparation (duplicates, events routed to subscribing threads, messages for closed threads), and `Completed` carries the token usage and context window, which a scheduler can use to trigger [compaction](../architecture.md).
 
 Steps must be serialized per thread across calls, because two concurrent steps for the same thread would race each other's history writes. Within a process, `step` takes `&mut self`, so one system instance can only run one call at a time. Across processes, serialization is the transport's contract: SQS FIFO message groups provide it, because Lambda never processes the same group in two invocations concurrently.
 
 ## Deferral
-While a thread waits on a non-passive tool call, subscription events and child reports are held back rather than allowed to interrupt the pending call. The `DeferQueue` you pass to `step` decides where held-back events wait:
+While a thread waits on a non-passive tool call, subscription events and child reports are held back rather than allowed to interrupt the pending call; while it waits on an [uninterruptible](../architecture.md#uninterruptible-tools) call, every other input is held back, user text included. The `DeferQueue` you pass to `step` decides where held-back inputs wait:
 
-- `NoDeferral` processes everything immediately. Use it when there is nowhere durable to park events, as in a Lambda.
+- `NoDeferral` processes everything immediately, accepting the interruption. Use it when there is nowhere durable to park events, as in a Lambda today.
 - `InMemoryDeferQueue` holds deferred events in memory. The [local driver](./running-locally.md) uses it, flushing when the tool call settles.
 - Your own `DeferQueue` implementation can park events durably (a database table, a delay queue) for a step-mode platform that wants driver-grade semantics.
 
