@@ -121,6 +121,24 @@ impl std::fmt::Debug for ThreadSpawn {
     }
 }
 
+/// A thread's inputs that were received but not yet committed, by stage
+/// (see the pending-inputs notes on [`ConversationStore`]).
+#[derive(Debug, Default, Clone)]
+pub struct PendingInputs {
+    /// Received but not yet folded into history, in arrival order.
+    pub queued: Vec<(InputMessage, String)>,
+    /// Folded into the in-memory history tail but not yet validated by model
+    /// output, in history order, with the dedup id each arrived under.
+    pub folded: Vec<(InfinityMessage, String)>,
+}
+
+impl PendingInputs {
+    /// Whether nothing is pending in either stage.
+    pub fn is_empty(&self) -> bool {
+        self.queued.is_empty() && self.folded.is_empty()
+    }
+}
+
 /// A thread's history as the model sees it, with its bookkeeping (see
 /// [`ConversationStore::load_history_view`]).
 #[derive(Debug, Clone)]
@@ -329,6 +347,92 @@ pub trait ConversationStore: Send + Sync + Clone {
         session_id: &ThreadId<str>,
         messages: Vec<(InfinityMessage, Option<String>)>,
     ) -> Result<(), Self::Error>;
+
+    // ── Pending inputs ──
+    //
+    // A resident runtime holds inputs in memory between receiving them and
+    // committing them to history, possibly for as long as a completion or a
+    // tool call takes. An input is in exactly one stage at a time, each with
+    // one owner, and every transition is recorded here by that owner at the
+    // moment it happens — so the journal is a mirror of the in-memory
+    // stages, and a later process can *restore* them rather than re-derive
+    // them:
+    //
+    // * **Queued** (`HistoryManager`'s input queue, which also holds the
+    //   inputs deferred behind a pending tool call): recorded by
+    //   [`journal_inputs`](Self::journal_inputs) when the thread takes the
+    //   input off its channel.
+    // * **Folded, unvalidated** (in the in-memory history tail, awaiting
+    //   model output): recorded by [`journal_folded`](Self::journal_folded)
+    //   from `HistoryManager::sync` at the commit barrier before the model
+    //   is invoked. The latest record for an id wins, so an overflow
+    //   placeholder replacement is recorded by folding again.
+    // * **Committed**: the [`append_messages`](Self::append_messages) that
+    //   carries the input's dedup id settles it.
+    // * **Gone** (dropped on overflow, consumed without
+    //   a history entry, stale): [`discard_input`](Self::discard_input).
+    //
+    // Loading a thread (`HistoryManager::new_with_history`) reads the
+    // journal back through [`pending_inputs`](Self::pending_inputs) and
+    // restores the stages: folded entries become the unvalidated history
+    // tail again (still unvalidated, so overflow recovery applies to them
+    // as before) and queued inputs go back to the queue, ahead of whatever
+    // arrives next. Nothing is replayed that had already been folded, so
+    // there is no reliance on a fold producing the same result twice — and
+    // nothing resumes by itself: a restored thread runs its next completion
+    // when its next input arrives. Implementations that have another
+    // durable record of inputs — a queue that redelivers until acknowledged
+    // — keep the no-op defaults.
+
+    /// Whether this store journals pending inputs (the methods below are
+    /// not no-ops). A runtime holds an input back — defers it — only when
+    /// the store can keep it; otherwise every input is processed as it
+    /// arrives, accepting the interruption it may cause.
+    fn journals_pending_inputs(&self) -> bool {
+        false
+    }
+
+    /// Record inputs the thread has received but not yet folded (see the
+    /// section notes). A redelivered id is recorded once.
+    async fn journal_inputs(
+        &self,
+        _thread_id: &ThreadId<str>,
+        _inputs: &[(InputMessage, String)],
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Record the thread's current unvalidated history entries (see the
+    /// section notes): inputs folded into history that the model has not
+    /// produced output for yet, with the dedup id each arrived under. Called
+    /// with the *whole* unvalidated tail at each commit barrier; the latest
+    /// record for an id wins.
+    async fn journal_folded(
+        &self,
+        _thread_id: &ThreadId<str>,
+        _entries: &[(InfinityMessage, String)],
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Forget a pending input that will never be committed. A no-op for an
+    /// id that is not pending.
+    async fn discard_input(
+        &self,
+        _thread_id: &ThreadId<str>,
+        _dedup_id: &str,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// The thread's pending inputs by stage (see the section notes), read
+    /// when the thread is loaded to restore them.
+    async fn pending_inputs(
+        &self,
+        _thread_id: &ThreadId<str>,
+    ) -> Result<PendingInputs, Self::Error> {
+        Ok(PendingInputs::default())
+    }
 
     /// Whether a message with dedup id `message_id` has already been
     /// persisted to `thread_id`'s own history.

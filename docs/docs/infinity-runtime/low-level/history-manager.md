@@ -35,8 +35,9 @@ Constructing the manager restores the thread's world from durable storage:
 Because everything is restored on load, an agent's full state can be rebuilt in any process, at any time, from the two stores. This is the property that makes the runtime serverless-capable.
 
 ## Committed History and the Turn Buffer
-The manager keeps three layers of unpersisted state on top of the in-memory `history`:
+The manager keeps four layers of unpersisted state on top of the in-memory `history`:
 
+- **Queued inputs** are inputs the thread has received but not yet folded into history. `enqueue_inputs` dedups them against the ids already handled and queues them; the thread's batching policy (`Thread::take_batch`) decides which of them `take_queued` hands to `handle_input`, so an input held back behind a pending tool call is simply left here. `discard_input` removes one that will never be folded.
 - **Unvalidated inputs** are inputs (user text, tool results, injected synthetic results) that the model has not produced any output for yet. Inputs accepted by `handle_input` land here. They are part of the in-memory history, so the next completion includes them, but `sync()` will not persist them: one of them could be the oversized message that overflows the model's context window, and persisting it would wedge the thread on that message forever. As soon as the model streams any output for a request, `mark_inputs_model_validated` promotes them, since output proves that the context fit.
 - **Known-safe items** (`pending_items`) are promoted inputs and model-produced content that will be persisted by the next `sync()`. Model output can only be committed after the inputs it answers have been promoted, so known-safe items always precede unvalidated ones in history order.
 
@@ -65,6 +66,8 @@ history.sync().await?;
 # Ok(())
 # }
 ```
+
+Every move between these layers and the store is a `HistoryManager` method that updates memory and the store's pending-input journal in the same call (`enqueue_inputs` → `journal_inputs`, `sync` → `journal_folded` for the unvalidated tail, `discard_input` and the overflow drop → `discard_input`, and a commit under the input's dedup id settles it), so the journal mirrors what the thread holds without anyone keeping a second copy. A store that does not journal (`journals_pending_inputs` is false) gets the memory side only. `new_with_history` reads the journal back and restores both stages — folded entries as the unvalidated tail, queued inputs as the queue — so a reloaded thread holds exactly what the previous incarnation held; it does not run a completion on its own.
 
 `sync` writes the known-safe items committed since the last sync through `ConversationStore::append_messages`. Every input that arrived through `handle_input` is paired with the dedup ID it arrived under; content the manager creates itself (model output, synthetic tool results) carries none, since it can never be redelivered. Unvalidated inputs stay in memory until the model has answered them. It asserts that the turn buffer is empty, since calling it with un-flushed turn content is a bug (that content would be silently lost).
 

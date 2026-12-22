@@ -18,7 +18,6 @@ use crate::traits::{ConversationStore, InputSender, StateStore};
 use rap_client::http::HttpClient;
 
 use super::builder::SystemInner;
-use super::defer::DeferQueue;
 use super::events::{AgentEvent, ReplaySnapshot, UserChoice};
 use super::observer::ThreadObserver;
 
@@ -47,7 +46,7 @@ pub enum StepOutcome {
 }
 
 /// What a thread's unanswered tool call allows to happen while its result is
-/// on its way (see [`Thread::pending_call`]).
+/// on its way (see `Thread::pending_call`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingCallKind {
     /// Waiting, not working (the sleep tools): any input may be processed
@@ -71,6 +70,15 @@ pub fn is_user_text_input(msg: &InputMessage) -> bool {
         && matches!(
             &msg.content,
             InputMessageContent::User(UserContent::Text(_))
+        )
+}
+
+/// Whether `msg` is the (non-synthetic) tool result answering `call_id`.
+pub fn is_tool_result_for(msg: &InputMessage, call_id: &str) -> bool {
+    msg.synthetic.is_none()
+        && matches!(
+            &msg.content,
+            InputMessageContent::User(UserContent::ToolResult(r)) if r.id == call_id
         )
 }
 
@@ -126,7 +134,10 @@ pub struct Thread<C: ConversationStore, S: StateStore, M: InputSender, H: HttpCl
     /// pending when the thread is loaded may have lost its result with the
     /// previous process (nothing replays inputs yet), so it is treated as an
     /// ordinary active call — user text settles it — rather than holding
-    /// every input forever.
+    /// every input forever. A recovery that replays the pending-input
+    /// journal must set this at load when the journal holds the call's
+    /// result (see the pending-inputs notes on
+    /// [`ConversationStore`](crate::traits::ConversationStore)).
     live_uninterruptible_call: RefCell<Option<String>>,
     /// Pending choices loaded from and kept in sync with this thread's state entry.
     pending_choices: RefCell<Vec<UserChoice>>,
@@ -207,6 +218,28 @@ where
         Ok(resolved)
     }
 
+    /// Queue inputs the thread has received (see
+    /// [`HistoryManager::enqueue_inputs`]). They are folded by a later
+    /// [`take_batch`](Self::take_batch) + [`step`](Self::step).
+    pub async fn enqueue_inputs(&self, inputs: Vec<(InputMessage, String)>) {
+        self.history.enqueue_inputs(inputs).await;
+    }
+
+    /// Whether the thread has queued inputs it has not folded yet (whether
+    /// or not they are processable right now).
+    pub fn has_queued_inputs(&self) -> bool {
+        self.history.has_queued()
+    }
+
+    /// Drop everything queued (and its journal entries). Used when the
+    /// queue cannot be processed at all, e.g. the thread's configuration
+    /// cannot be resolved, so the inputs are not retried forever.
+    pub async fn discard_queued_inputs(&self) {
+        for (_, id) in self.history.queued() {
+            self.history.discard_input(&id).await;
+        }
+    }
+
     /// A live view of the thread for bringing a new subscriber up to date:
     /// committed history plus the in-flight turn, the in-progress reasoning
     /// text, and whether a completion is currently streaming.
@@ -229,21 +262,6 @@ where
                 None
             }
         })
-    }
-
-    /// The thread is waiting for the result of a dispatched tool call whose
-    /// tool represents in-flight work (i.e. it is not a passive tool like the
-    /// sleep family). While this is `Some`, deferrable synthetic events must
-    /// not be processed — doing so would settle a call that is actually
-    /// still running as interrupted.
-    ///
-    /// If the thread's configuration has not been resolved yet (no step has
-    /// run), the call is conservatively treated as active.
-    pub fn pending_active_tool_call(&self) -> Option<String> {
-        match self.pending_call() {
-            Some((id, PendingCallKind::Active | PendingCallKind::Uninterruptible)) => Some(id),
-            Some((_, PendingCallKind::Passive)) | None => None,
-        }
     }
 
     /// The unanswered tool call at the history tail, if any, classified by
@@ -306,108 +324,92 @@ where
             .map_err(|e| Box::new(e) as BoxError)
     }
 
-    /// Apply the deferral policy to a batch of inputs, according to the
-    /// pending tool call (see [`PendingCallKind`]):
+    /// Take the queued inputs that can be processed now, leaving the rest
+    /// queued (that is what "deferring" an input means —
+    /// the queue is the one holding place). Which inputs are processable
+    /// depends on the pending tool call (see [`PendingCallKind`]):
     ///
-    /// * **None or passive:** everything is processed, and previously
-    ///   deferred inputs are drained after the incoming batch.
-    /// * **Active:** deferrable synthetic events are pushed into `defer`,
-    ///   unless the batch itself settles the pending call — via its actual
-    ///   result or an interrupting user message — in which case everything
-    ///   (plus the drained deferred inputs) is processed.
-    /// * **Uninterruptible:** *every* input other than the call's own result
-    ///   is pushed into `defer` (a compaction report excepted: it changes the
-    ///   view and never interrupts anything). Once the result is in the
-    ///   batch it is processed first, then the rest of the batch and the
-    ///   drained deferred inputs — so user text typed while the call was in
-    ///   flight becomes the next turn rather than an interruption.
+    /// * **None or passive:** everything.
+    /// * **Active:** everything except deferrable synthetic events, which
+    ///   wait so they do not settle the running call as interrupted — unless
+    ///   the queue settles the call (via its actual result or an
+    ///   interrupting user message), in which case they follow the rest.
+    /// * **Uninterruptible:** nothing until the call's own result is
+    ///   queued; then the result first and everything else after it, so
+    ///   user text typed while the call was in flight becomes the next turn
+    ///   rather than an interruption.
     ///
-    /// A queue that cannot defer ([`NoDeferral`](super::NoDeferral)) lets the
-    /// inputs through and accepts the interruption: that is the step-mode
-    /// behaviour until events are journaled durably on the platform.
-    ///
-    /// Returns the batch that should be passed to [`step`](Self::step).
-    pub async fn filter_deferrable<D: DeferQueue>(
-        &self,
-        inputs: Vec<(InputMessage, String)>,
-        defer: &mut D,
-    ) -> Result<Vec<(InputMessage, String)>, BoxError> {
-        // Deferral decisions depend on the pending tool's kind, so resolve
-        // the thread's configuration if it hasn't been yet.
+    /// A compaction report is always processable: it changes the view and
+    /// never interrupts anything. A store that does not journal pending
+    /// inputs ([`ConversationStore::journals_pending_inputs`]) has nowhere
+    /// to hold a deferred input, so everything is processable and the
+    /// interruption is accepted — the step-mode behaviour until events are
+    /// journaled durably on that platform.
+    pub async fn take_batch(&self) -> Result<Vec<(InputMessage, String)>, BoxError> {
+        let queued = self.history.queued();
+        if queued.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Processability depends on the pending tool's kind, so resolve the
+        // thread's configuration if it hasn't been yet (only now that there
+        // is something to process: resolving it has side effects, such as
+        // booting the thread's tool servers).
         self.resolved_config().await?;
-        let (pending_call_id, kind) = match self.pending_call() {
-            Some((_, PendingCallKind::Passive)) | None => {
-                let mut batch = inputs;
-                batch.extend(defer.drain().await?);
-                return Ok(batch);
-            }
-            Some(pending) => pending,
-        };
-        let is_pending_result = |msg: &InputMessage| {
-            msg.synthetic.is_none()
-                && matches!(
-                    &msg.content,
-                    InputMessageContent::User(UserContent::ToolResult(r))
-                        if r.id == pending_call_id
-                )
-        };
 
-        match kind {
-            PendingCallKind::Passive => unreachable!("bug: handled above"),
-            PendingCallKind::Active => {
-                // Flushing is safe when the batch itself settles the pending
-                // call first: either it contains the call's actual tool
-                // result, or a user text input (which deliberately interrupts
-                // the pending call). Batch items are processed before drained
-                // deferred items, so ordering is preserved.
-                let settles_pending = inputs
-                    .iter()
-                    .any(|(msg, _)| is_user_text_input(msg) || is_pending_result(msg));
-                if settles_pending {
-                    let mut batch = inputs;
-                    batch.extend(defer.drain().await?);
-                    return Ok(batch);
-                }
-
-                let mut batch = Vec::new();
-                for (msg, id) in inputs {
+        let mut processable: Vec<(InputMessage, String)> = Vec::new();
+        let pending = if self.inner.conversation_store.journals_pending_inputs() {
+            self.pending_call()
+        } else {
+            None
+        };
+        match pending {
+            Some((_, PendingCallKind::Passive)) | None => processable = queued,
+            Some((pending_call_id, PendingCallKind::Active)) => {
+                let settles_pending = queued.iter().any(|(msg, _)| {
+                    is_user_text_input(msg) || is_tool_result_for(msg, &pending_call_id)
+                });
+                let mut deferrable = Vec::new();
+                for (msg, id) in queued {
                     if is_deferrable_synthetic_event(&msg)
                         && !self.is_compaction_report(&msg).await?
-                        && defer.push(msg.clone(), id.clone()).await?
                     {
-                        continue;
+                        deferrable.push((msg, id));
+                    } else {
+                        processable.push((msg, id));
                     }
-                    batch.push((msg, id));
                 }
-                Ok(batch)
+                if settles_pending {
+                    // The deferred events follow whatever settles the call,
+                    // so they do not settle it as interrupted themselves.
+                    processable.extend(deferrable);
+                }
             }
-            PendingCallKind::Uninterruptible => {
-                if inputs.iter().any(|(msg, _)| is_pending_result(msg)) {
-                    // The result settles the call; it goes first so that
-                    // nothing else in the batch is folded ahead of it (user
-                    // text before it would settle the call as interrupted and
-                    // make the result stale).
-                    let (result, rest): (Vec<_>, Vec<_>) = inputs
+            Some((pending_call_id, PendingCallKind::Uninterruptible)) => {
+                let has_result = queued
+                    .iter()
+                    .any(|(msg, _)| is_tool_result_for(msg, &pending_call_id));
+                if has_result {
+                    // The result first, so nothing else is folded ahead of
+                    // it (user text before it would settle the call as
+                    // interrupted and make the result stale).
+                    let (result, rest): (Vec<_>, Vec<_>) = queued
                         .into_iter()
-                        .partition(|(msg, _)| is_pending_result(msg));
-                    let mut batch = result;
-                    batch.extend(rest);
-                    batch.extend(defer.drain().await?);
-                    return Ok(batch);
-                }
-
-                let mut batch = Vec::new();
-                for (msg, id) in inputs {
-                    if !self.is_compaction_report(&msg).await?
-                        && defer.push(msg.clone(), id.clone()).await?
-                    {
-                        continue;
+                        .partition(|(msg, _)| is_tool_result_for(msg, &pending_call_id));
+                    processable = result;
+                    processable.extend(rest);
+                } else {
+                    for (msg, id) in queued {
+                        if !self.is_compaction_report(&msg).await? {
+                            continue;
+                        }
+                        processable.push((msg, id));
                     }
-                    batch.push((msg, id));
                 }
-                Ok(batch)
             }
         }
+
+        let ids: Vec<String> = processable.iter().map(|(_, id)| id.clone()).collect();
+        Ok(self.history.take_queued(&ids))
     }
 
     /// Prepare a single input message into history, emitting the
@@ -424,12 +426,23 @@ where
         let thread_id = self.history.thread_id.clone();
         let prepare_result = event_processor::prepare_input(
             input_msg.clone(),
-            message_id,
+            message_id.clone(),
             &self.history,
             &self.inner.conversation_store,
             &self.inner.sender,
         )
         .await;
+
+        // Only a `Ready` input becomes a history entry (committed, with its
+        // dedup id, once the model validates it). Anything else was consumed
+        // here — applied as a compaction, surfaced as a challenge, ignored —
+        // and will never be committed, so it leaves the journal now. (An
+        // interrupt marker is folded *and* reported `Handled`; discarding
+        // its journal entry is harmless, the marker is committed on its own
+        // when it settles a call, and otherwise lives only in memory.)
+        if !matches!(prepare_result, Ok(event_processor::PrepareResult::Ready)) {
+            self.history.discard_input(&message_id).await;
+        }
 
         match prepare_result {
             Ok(event_processor::PrepareResult::Handled) => Ok(false),
@@ -525,11 +538,10 @@ where
         }
     }
 
-    /// Execute one step over a batch that has **not** been run through the
-    /// deferral policy: prepare `inputs` into history, run at most one
-    /// completion round, commit durably, and dispatch at most one
-    /// asynchronous tool call. Callers are expected to apply
-    /// [`filter_deferrable`](Self::filter_deferrable) first.
+    /// Execute one step over a batch taken from the queue with
+    /// [`take_batch`](Self::take_batch): prepare `inputs` into history, run
+    /// at most one completion round, commit durably, and dispatch at most
+    /// one tool call.
     ///
     /// Events are delivered to `observer` synchronously as they occur; the
     /// turn is synced to the conversation store before the tool call (if
@@ -540,7 +552,7 @@ where
     /// cancellation. **Note:** dropping the paired sender counts as
     /// cancellation, so callers that don't intend to cancel must keep the
     /// sender alive for the duration of the step.
-    pub async fn step_no_defer<O: ThreadObserver>(
+    pub async fn step<O: ThreadObserver>(
         &self,
         inputs: Vec<(InputMessage, String)>,
         observer: &O,

@@ -20,7 +20,7 @@ async fn pending_choices_are_thread_local_and_replayed() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            use super::{AgentSystemBuilder, EventCollector, NoDeferral};
+            use super::{AgentSystemBuilder, EventCollector};
             use crate::stores::{InMemoryConversationStore, InMemoryStateStore};
             use crate::traits::{ConversationStore, StateStore};
 
@@ -64,7 +64,6 @@ async fn pending_choices_are_thread_local_and_replayed() {
                         choice_input("t2", "choice-2"),
                     ],
                     &collector,
-                    &mut NoDeferral,
                 )
                 .await
                 .expect("persist choices");
@@ -535,6 +534,146 @@ async fn user_text_interrupts_active_completion() {
                         if t.text == "stop that"
                 )),
                 "{stored:?}"
+            );
+        })
+        .await;
+}
+
+/// An input a thread holds queued (here: an event deferred behind an active
+/// tool call) survives the process: a system restarted on the same store
+/// restores it from the journal, and the next input — the call's result —
+/// is processed together with it, in the same round, nothing lost and
+/// nothing duplicated. Nothing runs until that next input arrives.
+#[tokio::test(flavor = "current_thread")]
+async fn queued_input_survives_a_restart_and_is_processed_with_the_next_input() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (running, mut rx, mut ctrl, conv) = start_system(vec![Box::new(AsyncTool)], None);
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "do async")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_tool_call("tc-async", "async_tool", serde_json::json!({}));
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+
+            // Deferred behind the pending call, then the process goes away.
+            running
+                .send(
+                    subscription_event_input("t1", "tc-async", "sub event data").0,
+                    "sub-1",
+                )
+                .await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            running.shutdown().await;
+
+            let (mut running, mut rx, mut ctrl) =
+                start_system_on(conv, vec![Box::new(AsyncTool)], None, true);
+            // Nothing resumes on its own.
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(ctrl.try_next_request().is_none());
+
+            running
+                .send(tool_result_input("t1", "tc-async", "tool done").0, "res-1")
+                .await;
+            let req = ctrl.next_request().await;
+            let texts = tool_result_texts(&req);
+            assert!(
+                texts.iter().any(|t| t.contains("tool done")),
+                "the call's result answers it: {texts:?}"
+            );
+            assert_eq!(
+                texts
+                    .iter()
+                    .filter(|t| t.contains("sub event data"))
+                    .count(),
+                1,
+                "the restored event is processed once, after the result: {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|t| t.contains("interrupted")),
+                "{texts:?}"
+            );
+            ctrl.send_text("ok");
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+            wait_idle(&mut running).await;
+        })
+        .await;
+}
+
+/// An input folded into history but never validated (the completion it
+/// started failed fatally, so the driver idled out with it unvalidated)
+/// is restored when the thread is loaded again: the next user input runs
+/// a round that still sees it, and that round's output commits both.
+#[tokio::test(flavor = "current_thread")]
+async fn folded_input_left_by_a_failed_completion_is_restored_on_the_next_load() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            use crate::traits::ConversationStore;
+
+            let (mut running, mut rx, mut ctrl, conv) = start_system(vec![], None);
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "first question")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_error(infinity_provider_protocol::CompletionError::provider(
+                infinity_provider_protocol::ErrorClass::Fatal,
+                "auth expired",
+            ));
+            ctrl.drop_stream();
+            collect_until_finished(&mut rx).await;
+            wait_idle(&mut running).await;
+
+            // Not committed (never validated), but not lost either.
+            let stored = conv
+                .thread_messages(ThreadId::from_ref("t1"))
+                .unwrap_or_default();
+            assert!(
+                !format!("{stored:?}").contains("first question"),
+                "an unvalidated input is not committed: {stored:?}"
+            );
+
+            // The driver is gone; the next input loads the thread afresh.
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "second question")
+                .await;
+            let req = ctrl.next_request().await;
+            let history = format!("{:?}", req.chat_history);
+            let first = history
+                .find("first question")
+                .expect("the restored input is in the request");
+            let second = history
+                .find("second question")
+                .expect("the new input is in the request");
+            assert!(first < second, "restored input comes first: {history}");
+            assert_eq!(
+                history.matches("first question").count(),
+                1,
+                "restored once: {history}"
+            );
+            ctrl.send_text("both answered");
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+            wait_idle(&mut running).await;
+
+            let stored = format!(
+                "{:?}",
+                conv.thread_messages(ThreadId::from_ref("t1"))
+                    .unwrap_or_default()
+            );
+            assert!(stored.contains("first question") && stored.contains("second question"));
+            assert!(
+                conv.pending_inputs(ThreadId::from_ref("t1"))
+                    .await
+                    .expect("pending")
+                    .is_empty()
             );
         })
         .await;
@@ -1887,11 +2026,12 @@ async fn oversized_tool_result_never_wedges_the_thread() {
         .await;
 }
 
-/// Reboot recovery: a session dies while a tool result was still
-/// unvalidated, so the durable store ends on the unanswered tool *call*.
-/// When a fresh session boots from that store and user input arrives, the
-/// stranded call must be settled with an interrupt (rendered to the model
-/// as an "interrupted" result) and the thread must keep working.
+/// Reboot recovery: a session dies while a tool call is still waiting for
+/// its result, so the durable store ends on the unanswered tool *call* and
+/// nothing is journaled for it. When a fresh session boots from that store
+/// and user input arrives, the stranded call must be settled with an
+/// interrupt (rendered to the model as an "interrupted" result) and the
+/// thread must keep working.
 #[tokio::test(flavor = "current_thread")]
 async fn rebooted_session_settles_persisted_unanswered_tool_call() {
     let local = tokio::task::LocalSet::new();
@@ -1903,9 +2043,8 @@ async fn rebooted_session_settles_persisted_unanswered_tool_call() {
             let conv = InMemoryConversationStore::new();
             let state = InMemoryStateStore::new();
 
-            // ── Session 1: the model calls a tool; its (oversized) result
-            // arrives but the session shuts down before the model produces
-            // any output for it. ──
+            // ── Session 1: the model calls a tool; the session shuts down
+            // before the result ever arrives. ──
             let (model1, mut ctrl1) = model_source(None);
             let (tx1, mut rx1) = mpsc::unbounded_channel();
             let running1 = AgentSystemBuilder::new_local(conv.clone(), state.clone(), model1)
@@ -1918,21 +2057,12 @@ async fn rebooted_session_settles_persisted_unanswered_tool_call() {
             ctrl1.send_tool_call("tc-1", "async_tool", serde_json::json!({}));
             ctrl1.finish();
             collect_until_finished(&mut rx1).await;
-
-            running1
-                .send(
-                    tool_result_input("t1", "tc-1", "HUGE TOOL RESULT").0,
-                    "res-1",
-                )
-                .await;
-            let _req2 = ctrl1.next_request().await;
             running1.shutdown().await;
 
-            // Durable state ends on the unanswered tool call; the
-            // unvalidated result was not persisted.
+            // Durable state ends on the unanswered tool call.
             let stored = persisted(&conv, "t1");
             assert!(
-                stored.contains("tc-1") && !stored.contains("HUGE TOOL RESULT"),
+                stored.contains("tc-1") && !stored.contains("ToolResult"),
                 "store must end on the unanswered call; store: {stored}"
             );
 
@@ -1971,6 +2101,103 @@ async fn rebooted_session_settles_persisted_unanswered_tool_call() {
                     && stored.contains("hello again")
                     && stored.contains("back online"),
                 "recovered round must persist; store: {stored}"
+            );
+        })
+        .await;
+}
+
+/// Reboot recovery when the tool result *had* arrived: the session dies
+/// with the result folded into history but not yet validated by model
+/// output, so the durable history ends on the call while the journal holds
+/// the folded result. A fresh session restores it as the unvalidated tail,
+/// so the call is answered by its real result — not settled as interrupted
+/// — and the next round validates and commits both.
+#[tokio::test(flavor = "current_thread")]
+async fn rebooted_session_restores_folded_tool_result() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            use super::AgentSystemBuilder;
+            use crate::stores::{InMemoryConversationStore, InMemoryStateStore};
+            use crate::traits::ConversationStore;
+
+            let conv = InMemoryConversationStore::new();
+            let state = InMemoryStateStore::new();
+
+            // ── Session 1: the tool's result arrives, the model is invoked
+            // with it, and the session shuts down before any output. ──
+            let (model1, mut ctrl1) = model_source(None);
+            let (tx1, mut rx1) = mpsc::unbounded_channel();
+            let running1 = AgentSystemBuilder::new_local(conv.clone(), state.clone(), model1)
+                .tools(vec![Box::new(AsyncTool) as Box<dyn Tool<ChannelSender>>])
+                .start_with_observer(move |_thread_id| TestObserver { tx: tx1.clone() });
+            running1
+                .send_user_text(ThreadId::from_ref("t1"), "do something")
+                .await;
+            let _req1 = ctrl1.next_request().await;
+            ctrl1.send_tool_call("tc-1", "async_tool", serde_json::json!({}));
+            ctrl1.finish();
+            collect_until_finished(&mut rx1).await;
+            running1
+                .send(
+                    tool_result_input("t1", "tc-1", "the real result").0,
+                    "res-1",
+                )
+                .await;
+            let _req2 = ctrl1.next_request().await;
+            running1.shutdown().await;
+
+            // Committed history ends on the call; the result is journaled as
+            // folded, not committed.
+            let stored = persisted(&conv, "t1");
+            assert!(
+                stored.contains("tc-1") && !stored.contains("the real result"),
+                "store: {stored}"
+            );
+            let pending = conv
+                .pending_inputs(ThreadId::from_ref("t1"))
+                .await
+                .expect("pending");
+            assert_eq!(pending.folded.len(), 1, "{pending:?}");
+
+            // ── Session 2 ──
+            let (model2, mut ctrl2) = model_source(None);
+            let (tx2, mut rx2) = mpsc::unbounded_channel();
+            let mut running2 = AgentSystemBuilder::new_local(conv.clone(), state.clone(), model2)
+                .tools(vec![Box::new(AsyncTool) as Box<dyn Tool<ChannelSender>>])
+                .start_with_observer(move |_thread_id| TestObserver { tx: tx2.clone() });
+            running2
+                .send_user_text(ThreadId::from_ref("t1"), "hello again")
+                .await;
+
+            let req = ctrl2.next_request().await;
+            let texts = tool_result_texts(&req);
+            assert_eq!(
+                texts,
+                vec!["the real result".to_owned()],
+                "the restored result answers the call: {:?}",
+                req.chat_history
+            );
+            assert!(format!("{:?}", req.chat_history).contains("hello again"));
+
+            ctrl2.send_text("back online");
+            ctrl2.finish();
+            collect_until_finished(&mut rx2).await;
+            wait_idle(&mut running2).await;
+
+            let stored = persisted(&conv, "t1");
+            assert!(
+                stored.contains("the real result")
+                    && stored.contains("hello again")
+                    && stored.contains("back online")
+                    && !stored.contains("Interrupt"),
+                "the recovered round persists the result, not an interrupt: {stored}"
+            );
+            assert!(
+                conv.pending_inputs(ThreadId::from_ref("t1"))
+                    .await
+                    .expect("pending")
+                    .is_empty()
             );
         })
         .await;
@@ -2428,24 +2655,19 @@ async fn parent_message_after_fatal_error_still_reaches_sleeping_child() {
         .await;
 }
 
-/// Known issue: the child is waiting on an *active* tool call when the parent
-/// message arrives (so the message is deferred). The tool result then lands
-/// together with the drained parent message, but the completion fails with a
-/// fatal provider error: both inputs were consumed from the queue yet never
-/// persisted. The store still ends with the dangling tool call, so after the
-/// driver exits every later parent message defers forever against a tool
-/// result that can never arrive again.
+/// The child is waiting on an *active* tool call when the parent message
+/// arrives (so the message is deferred). The tool result then lands together
+/// with the drained parent message, but the completion fails with a fatal
+/// provider error: both inputs were folded into history yet never validated,
+/// so neither is committed, and the driver idles out. The committed store
+/// still ends with the tool call — which used to wedge the thread: every
+/// later parent message deferred forever against a result that could never
+/// arrive again.
 ///
-/// Unlike the sleeping-child case above (where the pending call is passive
-/// and the waiting state is re-derivable from the store), recovering here
-/// needs the driver to stay resident while it holds consumed-but-unpersisted
-/// inputs, or a deferral policy that eventually gives up on a dangling call.
-///
-/// Expected-failure marker: `should_panic` pins the broken behavior. When
-/// the wedge is fixed, this test starts failing — remove the attribute (the
-/// body already asserts the desired behavior).
+/// The pending-input journal is what un-wedges it: the folded result and
+/// message are restored as the unvalidated tail when the thread is loaded
+/// again, so the call is answered and the next parent message is processed.
 #[tokio::test(flavor = "current_thread")]
-#[should_panic(expected = "the child must receive parent messages after the provider recovers")]
 async fn parent_message_after_fatal_error_during_active_tool_call() {
     let local = tokio::task::LocalSet::new();
     local

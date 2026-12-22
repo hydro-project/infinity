@@ -14,8 +14,7 @@ use infinity_agent_core::ThreadId;
 use infinity_agent_core::event_processor;
 use infinity_agent_core::message::InputMessage;
 use infinity_agent_core::system::{
-    AgentEvent, AgentSystemBuilder, EventCollector, NoDeferral, StaticModel, ThreadConfig,
-    ThreadConfigSource,
+    AgentEvent, AgentSystemBuilder, EventCollector, StaticModel, ThreadConfig, ThreadConfigSource,
 };
 use infinity_agent_core::tools::Tool;
 use infinity_agent_core::tools::config::ToolsConfig;
@@ -171,11 +170,12 @@ pub(crate) async fn function_handler(event: LambdaEvent<SqsEvent>) -> Result<(),
     .callback_url(callback_url)
     .build();
 
-    // One SQS delivery = one slice per thread in the batch. There is nowhere
-    // to hold deferred events in a Lambda, so `NoDeferral` processes
-    // everything immediately.
+    // One SQS delivery = one slice per thread in the batch. The DSQL store
+    // does not journal pending inputs, so there is nowhere to hold an input
+    // back: everything is processed immediately (see
+    // `ConversationStore::journals_pending_inputs`).
     let collector = EventCollector::new();
-    system.step(inputs, &collector, &mut NoDeferral).await?;
+    system.step(inputs, &collector).await?;
 
     // Transform each thread's events into output-queue messages.
     #[derive(Default)]

@@ -41,12 +41,12 @@
 
 use async_trait::async_trait;
 use infinity_agent_core::ThreadId;
-use infinity_agent_core::message::InfinityMessage;
+use infinity_agent_core::message::{InfinityMessage, InputMessage};
 use infinity_agent_core::stores::{
     self as core_stores, CompactionSummary, ThreadInfo, ThreadState,
 };
 use infinity_agent_core::system::UserChoice;
-use infinity_agent_core::traits::{ConversationStore, StateStore, ThreadSpawn};
+use infinity_agent_core::traits::{ConversationStore, PendingInputs, StateStore, ThreadSpawn};
 use infinity_protocol::ModelRef;
 use infinity_provider_protocol::message::Message;
 use serde::{Deserialize, Serialize};
@@ -263,6 +263,7 @@ impl From<ThreadSnapshot> for LoadedThreadLog {
         LoadedThreadLog {
             messages: s.messages,
             compaction_summaries: s.compaction_summaries,
+            pending_inputs: PendingInputs::default(),
         }
     }
 }
@@ -532,6 +533,7 @@ impl PersistentConversationStore {
         let contents = LoadedThreadLog {
             messages: self.core.thread_messages(thread_id).unwrap_or_default(),
             compaction_summaries: self.core.thread_compaction_summaries(thread_id),
+            pending_inputs: self.core.thread_pending_inputs(thread_id),
         };
         ThreadLog {
             path: &log_path(dir, thread_id),
@@ -649,6 +651,12 @@ impl PersistentConversationStore {
                     .core
                     .set_thread_compaction_summaries(thread_id, contents.compaction_summaries),
                 "bug: thread {thread_id} compaction summaries loaded twice"
+            );
+            assert!(
+                !self
+                    .core
+                    .set_thread_pending_inputs(thread_id, contents.pending_inputs),
+                "bug: thread {thread_id} pending inputs loaded twice"
             );
         }
 
@@ -1130,6 +1138,105 @@ impl ConversationStore for PersistentConversationStore {
         self.append_log(session_id, &entries)?;
         self.core.append_messages(session_id, messages).await?;
         Ok(())
+    }
+
+    fn journals_pending_inputs(&self) -> bool {
+        true
+    }
+
+    async fn journal_inputs(
+        &self,
+        thread_id: &ThreadId<str>,
+        inputs: &[(InputMessage, String)],
+    ) -> Result<(), MemoryError> {
+        self.ensure_thread_loaded(thread_id)?;
+        // Only ids not already pending: a redelivery is recorded once.
+        let already = self.core.thread_pending_inputs(thread_id);
+        let entries: Vec<ThreadLogEntry> = inputs
+            .iter()
+            .filter(|(_, id)| {
+                !already.queued.iter().any(|(_, q)| q == id)
+                    && !already.folded.iter().any(|(_, f)| f == id)
+            })
+            .map(|(message, id)| ThreadLogEntry::Input {
+                id: id.clone(),
+                message: message.clone(),
+            })
+            .collect();
+        if entries.is_empty() {
+            return Ok(());
+        }
+        // Durable first, then in memory (as for `append_messages`).
+        self.append_log(thread_id, &entries)?;
+        self.core.journal_inputs(thread_id, inputs).await?;
+        Ok(())
+    }
+
+    async fn journal_folded(
+        &self,
+        thread_id: &ThreadId<str>,
+        entries: &[(InfinityMessage, String)],
+    ) -> Result<(), MemoryError> {
+        self.ensure_thread_loaded(thread_id)?;
+        // The whole unvalidated tail is reported at every commit barrier;
+        // only record what changed (a newly folded input, or a replaced
+        // body) so an input that stays unvalidated across rounds does not
+        // grow the log.
+        let already = self.core.thread_pending_inputs(thread_id);
+        let unchanged = |entry: &InfinityMessage, id: &str| {
+            already
+                .folded
+                .iter()
+                .find(|(_, f)| f == id)
+                .is_some_and(|(recorded, _)| {
+                    serde_json::to_value(recorded).ok() == serde_json::to_value(entry).ok()
+                })
+        };
+        let log_entries: Vec<ThreadLogEntry> = entries
+            .iter()
+            .filter(|(entry, id)| !unchanged(entry, id))
+            .map(|(entry, id)| ThreadLogEntry::Folded {
+                id: id.clone(),
+                entry: entry.clone(),
+            })
+            .collect();
+        if !log_entries.is_empty() {
+            self.append_log(thread_id, &log_entries)?;
+        }
+        self.core.journal_folded(thread_id, entries).await?;
+        Ok(())
+    }
+
+    async fn discard_input(
+        &self,
+        thread_id: &ThreadId<str>,
+        dedup_id: &str,
+    ) -> Result<(), MemoryError> {
+        self.ensure_thread_loaded(thread_id)?;
+        let pending = self.core.thread_pending_inputs(thread_id);
+        if !pending.queued.iter().any(|(_, id)| id == dedup_id)
+            && !pending.folded.iter().any(|(_, id)| id == dedup_id)
+        {
+            // Not pending (never journaled, or already settled): nothing to
+            // record.
+            return Ok(());
+        }
+        self.append_log(
+            thread_id,
+            &[ThreadLogEntry::Dropped {
+                id: dedup_id.to_owned(),
+            }],
+        )?;
+        self.core.discard_input(thread_id, dedup_id).await?;
+        Ok(())
+    }
+
+    async fn pending_inputs(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<PendingInputs, MemoryError> {
+        self.ensure_thread_loaded(thread_id)?;
+        Ok(self.core.thread_pending_inputs(thread_id))
     }
 
     async fn is_message_processed(
@@ -1649,7 +1756,84 @@ mod tests {
         })
     }
 
-    // ── Crash-safe spawning ──
+    // ── Pending-input journal ──
+
+    /// Journaled inputs survive a reload until committed (a message with the
+    /// same dedup id) or discarded; a redelivered id is recorded once.
+    #[tokio::test]
+    async fn journaled_inputs_are_pending_until_committed_or_discarded() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let input = |id: &str, text: &str| (InputMessage::user_text("root", text), id.to_owned());
+        {
+            let store = PersistentConversationStore::new_with_dir(
+                dir.path(),
+                test_model(),
+                Arc::new(crate::ids::UuidIdSource),
+            );
+            store
+                .ensure_root_thread(ThreadId::from_ref("root"))
+                .await
+                .expect("ensure root thread");
+            store
+                .journal_inputs(
+                    ThreadId::from_ref("root"),
+                    &[
+                        input("a", "first"),
+                        input("b", "second"),
+                        input("c", "third"),
+                    ],
+                )
+                .await
+                .expect("journal");
+            // A redelivery is recorded once.
+            store
+                .journal_inputs(ThreadId::from_ref("root"), &[input("a", "first")])
+                .await
+                .expect("journal again");
+            // `b` is committed, `a` is discarded, `c` stays pending.
+            store
+                .append_messages(
+                    ThreadId::from_ref("root"),
+                    vec![(user_msg("second"), Some("b".to_owned()))],
+                )
+                .await
+                .expect("commit b");
+            store
+                .discard_input(ThreadId::from_ref("root"), "a")
+                .await
+                .expect("discard a");
+            // Discarding something that is not pending records nothing.
+            store
+                .discard_input(ThreadId::from_ref("root"), "never-journaled")
+                .await
+                .expect("discard unknown");
+        }
+
+        let reloaded = PersistentConversationStore::new_with_dir(
+            dir.path(),
+            test_model(),
+            Arc::new(crate::ids::UuidIdSource),
+        );
+        let pending = reloaded
+            .pending_inputs(ThreadId::from_ref("root"))
+            .await
+            .expect("pending inputs");
+        assert_eq!(
+            pending
+                .queued
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["c"],
+            "only the uncommitted, undiscarded input survives: {pending:?}"
+        );
+        assert!(pending.folded.is_empty());
+        assert!(matches!(
+            &pending.queued[0].0.content,
+            infinity_agent_core::message::InputMessageContent::User(UserContent::Text(t))
+                if t.text == "third"
+        ));
+    }
 
     /// Spawning twice with the same identity returns the same child and
     /// creates nothing new: re-executing a spawn after a crash or a

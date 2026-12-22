@@ -28,8 +28,9 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use infinity_agent_core::ThreadId;
-use infinity_agent_core::message::InfinityMessage;
+use infinity_agent_core::message::{InfinityMessage, InputMessage};
 use infinity_agent_core::stores::CompactionSummary;
+use infinity_agent_core::traits::PendingInputs;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -38,7 +39,12 @@ use serde::{Deserialize, Serialize};
 pub const LEGACY_VERSION: u32 = 0;
 
 /// Current format version of a thread's conversation log (`{thread_id}.jsonl`).
-pub const THREAD_LOG_VERSION: u32 = 1;
+///
+/// * 1: `message` and `compaction_summary` entries.
+/// * 2: adds `input`, `folded` and `dropped` entries (the pending-input
+///   journal). A version-1 log is upgraded in place the first time it is
+///   loaded.
+pub const THREAD_LOG_VERSION: u32 = 2;
 /// Current format version of a thread's metadata file (`{thread_id}.meta.json`).
 pub const THREAD_META_VERSION: u32 = 1;
 /// Current format version of a thread's views file (`{thread_id}.views.json`).
@@ -117,6 +123,12 @@ pub fn check_version(path: &Path, found: u32, supported: u32) -> Result<(), Pers
         });
     }
     Ok(())
+}
+
+/// Remove `id` from whichever pending stage it is in (committed or dropped).
+fn settle_pending(pending: &mut PendingInputs, id: &str) {
+    pending.queued.retain(|(_, q)| q != id);
+    pending.folded.retain(|(_, f)| f != id);
 }
 
 /// Flush a directory so a rename (or new file) inside it is durable.
@@ -245,14 +257,29 @@ pub enum ThreadLogEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         system_prompt: Option<String>,
     },
+    /// An input the thread received and holds queued, not yet folded into
+    /// history (see the pending-inputs notes on
+    /// [`ConversationStore`](infinity_agent_core::traits::ConversationStore)).
+    /// It stays pending until a [`Folded`](Self::Folded) entry with the same
+    /// `id` moves it on, a [`Message`](Self::Message) with the same `id`
+    /// commits it, or a [`Dropped`](Self::Dropped) names it.
+    Input { id: String, message: InputMessage },
+    /// An input folded into the thread's in-memory history but not yet
+    /// validated by model output: the history entry it became. The latest
+    /// entry for an `id` wins. Settled like [`Input`](Self::Input).
+    Folded { id: String, entry: InfinityMessage },
+    /// A pending input that will never be committed.
+    Dropped { id: String },
 }
 
 /// The contents of a thread log after loading. Message ids follow the
-/// [`ThreadLogEntry::Message`] convention.
+/// [`ThreadLogEntry::Message`] convention; `pending_inputs` are the
+/// journaled inputs neither committed nor dropped, by stage.
 #[derive(Debug, Default)]
 pub struct LoadedThreadLog {
     pub messages: Vec<(InfinityMessage, Option<String>)>,
     pub compaction_summaries: Vec<CompactionSummary>,
+    pub pending_inputs: PendingInputs,
 }
 
 /// A thread's append-only conversation log at a fixed path.
@@ -323,6 +350,7 @@ impl ThreadLog<'_> {
 
         let mut loaded = LoadedThreadLog::default();
         let mut saw_header = false;
+        let mut header_version = THREAD_LOG_VERSION;
         for (idx, line) in complete.split(|&b| b == b'\n').enumerate() {
             if line.is_empty() {
                 // The final split element after the last '\n', or a stray
@@ -337,6 +365,7 @@ impl ThreadLog<'_> {
                         return Err(self.corrupt(format!("line {}: duplicate header", idx + 1)));
                     }
                     check_version(self.path, version, THREAD_LOG_VERSION)?;
+                    header_version = version;
                     if thread_id != *self.thread_id {
                         return Err(self.corrupt(format!(
                             "header names thread {thread_id} but file belongs to {}",
@@ -351,7 +380,13 @@ impl ThreadLog<'_> {
                         idx + 1
                     )));
                 }
-                ThreadLogEntry::Message { id, message } => loaded.messages.push((message, id)),
+                ThreadLogEntry::Message { id, message } => {
+                    // Committing an input settles its pending entry.
+                    if let Some(id) = &id {
+                        settle_pending(&mut loaded.pending_inputs, id);
+                    }
+                    loaded.messages.push((message, id));
+                }
                 ThreadLogEntry::CompactionSummary {
                     summary,
                     up_to_order,
@@ -361,6 +396,23 @@ impl ThreadLog<'_> {
                     up_to_order,
                     system_prompt,
                 }),
+                ThreadLogEntry::Input { id, message } => {
+                    let pending = &mut loaded.pending_inputs;
+                    let known = pending.queued.iter().any(|(_, q)| *q == id)
+                        || pending.folded.iter().any(|(_, f)| *f == id);
+                    if !known {
+                        pending.queued.push((message, id));
+                    }
+                }
+                ThreadLogEntry::Folded { id, entry } => {
+                    let pending = &mut loaded.pending_inputs;
+                    pending.queued.retain(|(_, q)| *q != id);
+                    match pending.folded.iter_mut().find(|(_, f)| *f == id) {
+                        Some(slot) => slot.0 = entry,
+                        None => pending.folded.push((entry, id)),
+                    }
+                }
+                ThreadLogEntry::Dropped { id } => settle_pending(&mut loaded.pending_inputs, &id),
             }
         }
         // Repair only once the whole prefix has parsed, so a corrupt log is
@@ -377,6 +429,19 @@ impl ThreadLog<'_> {
                 .open(self.path)
                 .and_then(|f| f.set_len(valid_len as u64))
                 .map_err(|e| io_err(self.path, e))?;
+        }
+        // Upgrade an older log in place once it has been read, so every
+        // file on disk is at the current version (and a daemon that is then
+        // rolled back refuses it cleanly instead of tripping over entry
+        // kinds it does not know). Atomic: a crash leaves the old file.
+        if saw_header && header_version < THREAD_LOG_VERSION {
+            tracing::info!(
+                path = %self.path.display(),
+                from = header_version,
+                to = THREAD_LOG_VERSION,
+                "upgrading thread log format"
+            );
+            self.rewrite(&loaded)?;
         }
         // An empty (or fully torn) file is indistinguishable from a missing
         // one: the header is written with the first append.
@@ -476,6 +541,18 @@ impl ThreadLog<'_> {
                     system_prompt: c.system_prompt.clone(),
                 }
             }))
+            .chain(contents.pending_inputs.queued.iter().map(|(message, id)| {
+                ThreadLogEntry::Input {
+                    id: id.clone(),
+                    message: message.clone(),
+                }
+            }))
+            .chain(contents.pending_inputs.folded.iter().map(|(entry, id)| {
+                ThreadLogEntry::Folded {
+                    id: id.clone(),
+                    entry: entry.clone(),
+                }
+            }))
             .collect();
         buf.extend(self.encode(&entries)?);
         write_atomic(self.path, &buf)
@@ -509,6 +586,196 @@ mod tests {
             id: Some(id.to_owned()),
             message: user(text),
         }
+    }
+
+    fn input_entry(id: &str, text: &str) -> ThreadLogEntry {
+        ThreadLogEntry::Input {
+            id: id.to_owned(),
+            message: InputMessage::user_text("t", text),
+        }
+    }
+
+    /// The dedup ids of the queued (not yet folded) pending inputs.
+    fn queued_ids(loaded: &LoadedThreadLog) -> Vec<&str> {
+        loaded
+            .pending_inputs
+            .queued
+            .iter()
+            .map(|(_, id)| id.as_str())
+            .collect()
+    }
+
+    /// The folded pending inputs as `(dedup id, history entry)` pairs.
+    fn folded(loaded: &LoadedThreadLog) -> Vec<(&str, &InfinityMessage)> {
+        loaded
+            .pending_inputs
+            .folded
+            .iter()
+            .map(|(entry, id)| (id.as_str(), entry))
+            .collect()
+    }
+
+    /// A journaled input stays pending until a message with its id commits
+    /// it or a `dropped` entry names it; order of arrival is preserved and a
+    /// redelivered id is recorded once.
+    #[test]
+    fn pending_inputs_follow_commit_and_drop_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("t.jsonl");
+        let log = ThreadLog {
+            path: &path,
+            thread_id: ThreadId::from_ref("t"),
+        };
+        log.append(&[
+            input_entry("a", "first"),
+            input_entry("b", "second"),
+            input_entry("c", "third"),
+            input_entry("a", "first again"),
+        ])
+        .expect("append inputs");
+        assert_eq!(
+            queued_ids(&log.load().expect("load").expect("exists")),
+            ["a", "b", "c"]
+        );
+
+        // `b` is committed, `a` is dropped; `c` stays pending.
+        log.append(&[
+            msg_entry("b", "second"),
+            ThreadLogEntry::Dropped { id: "a".to_owned() },
+        ])
+        .expect("append settlements");
+        let loaded = log.load().expect("load").expect("exists");
+        assert_eq!(queued_ids(&loaded), ["c"]);
+        assert_eq!(
+            as_json(&loaded.messages),
+            as_json(&[(user("second"), Some("b".to_owned()))])
+        );
+
+        // A rewrite (used for upgrades and imports) keeps the pending set.
+        log.rewrite(&loaded).expect("rewrite");
+        assert_eq!(
+            queued_ids(&log.load().expect("load").expect("exists")),
+            ["c"]
+        );
+    }
+
+    /// A `folded` entry moves an input from the queued stage to the folded
+    /// stage, carrying the history entry it became; a later `folded` entry
+    /// for the same id replaces that entry (the unvalidated tail is
+    /// re-reported after an overflow rewrites it). Committing or dropping
+    /// the id settles it from either stage.
+    #[test]
+    fn folded_entries_move_inputs_between_stages_and_latest_wins() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("t.jsonl");
+        let log = ThreadLog {
+            path: &path,
+            thread_id: ThreadId::from_ref("t"),
+        };
+        log.append(&[
+            input_entry("a", "first"),
+            input_entry("b", "second"),
+            ThreadLogEntry::Folded {
+                id: "a".to_owned(),
+                entry: user("first"),
+            },
+        ])
+        .expect("append");
+        let loaded = log.load().expect("load").expect("exists");
+        assert_eq!(queued_ids(&loaded), ["b"]);
+        assert_eq!(
+            folded(&loaded)
+                .iter()
+                .map(|(id, m)| (*id, serde_json::to_value(m).expect("serialize")))
+                .collect::<Vec<_>>(),
+            [("a", serde_json::to_value(user("first")).expect("serialize"))]
+        );
+
+        // The folded entry is replaced, not duplicated; a redelivered input
+        // for a folded id is not re-queued.
+        log.append(&[
+            ThreadLogEntry::Folded {
+                id: "a".to_owned(),
+                entry: user("first (rewritten)"),
+            },
+            input_entry("a", "first"),
+        ])
+        .expect("append replacement");
+        let loaded = log.load().expect("load").expect("exists");
+        assert_eq!(queued_ids(&loaded), ["b"]);
+        assert_eq!(
+            folded(&loaded)
+                .iter()
+                .map(|(id, m)| (*id, serde_json::to_value(m).expect("serialize")))
+                .collect::<Vec<_>>(),
+            [(
+                "a",
+                serde_json::to_value(user("first (rewritten)")).expect("serialize")
+            )]
+        );
+
+        // A rewrite keeps both stages.
+        log.rewrite(&loaded).expect("rewrite");
+        let loaded = log.load().expect("load").expect("exists");
+        assert_eq!(queued_ids(&loaded), ["b"]);
+        assert_eq!(folded(&loaded).len(), 1);
+
+        // Committing `a` and dropping `b` settles both stages.
+        log.append(&[
+            msg_entry("a", "first (rewritten)"),
+            ThreadLogEntry::Dropped { id: "b".to_owned() },
+        ])
+        .expect("append settlements");
+        let loaded = log.load().expect("load").expect("exists");
+        assert!(
+            loaded.pending_inputs.is_empty(),
+            "{:?}",
+            loaded.pending_inputs
+        );
+        assert_eq!(
+            as_json(&loaded.messages),
+            as_json(&[(user("first (rewritten)"), Some("a".to_owned()))])
+        );
+    }
+
+    /// A log written at format version 1 loads and is upgraded in place to
+    /// the current version, so a later rollback refuses it cleanly rather
+    /// than choking on `input` entries appended afterwards.
+    #[test]
+    fn version_1_log_is_upgraded_on_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("t.jsonl");
+        let header = serde_json::json!({"kind": "header", "version": 1, "thread_id": "t"});
+        let message = serde_json::to_value(msg_entry("m1", "one")).expect("serialize");
+        std::fs::write(&path, format!("{header}\n{message}\n")).expect("write v1 log");
+
+        let log = ThreadLog {
+            path: &path,
+            thread_id: ThreadId::from_ref("t"),
+        };
+        let loaded = log.load().expect("load v1").expect("exists");
+        assert_eq!(
+            as_json(&loaded.messages),
+            as_json(&[(user("one"), Some("m1".to_owned()))])
+        );
+        assert!(loaded.pending_inputs.is_empty());
+
+        let first_line = std::fs::read_to_string(&path)
+            .expect("read")
+            .lines()
+            .next()
+            .expect("header")
+            .to_owned();
+        let header: serde_json::Value = serde_json::from_str(&first_line).expect("parse header");
+        assert_eq!(header["version"], THREAD_LOG_VERSION);
+
+        // And the upgraded log accepts the new entry kinds.
+        log.append(&[input_entry("p", "pending")])
+            .expect("append input");
+        assert_eq!(
+            queued_ids(&log.load().expect("load").expect("exists")),
+            ["p"]
+        );
     }
 
     #[test]
@@ -725,6 +992,7 @@ mod tests {
         log.rewrite(&LoadedThreadLog {
             messages: vec![(user("new"), None)],
             compaction_summaries: vec![],
+            pending_inputs: PendingInputs::default(),
         })
         .expect("rewrite");
         let loaded = log.load().expect("load").expect("exists");

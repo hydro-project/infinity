@@ -14,9 +14,11 @@ use async_trait::async_trait;
 use rap_protocol::{ChoiceId, ThreadId, ToolCallId};
 use serde::{Deserialize, Serialize};
 
-use crate::message::InfinityMessage;
+use crate::message::{InfinityMessage, InputMessage};
 use crate::system::UserChoice;
-use crate::traits::{ConversationStore, SpawnContext, SpawnKind, StateStore, ThreadSpawn};
+use crate::traits::{
+    ConversationStore, PendingInputs, SpawnContext, SpawnKind, StateStore, ThreadSpawn,
+};
 
 /// Error type for the in-memory stores. The operations themselves are
 /// infallible; this exists to satisfy the trait signatures.
@@ -102,6 +104,9 @@ pub struct InMemoryConversationStore {
     messages: Arc<Mutex<HashMap<ThreadId, ThreadMessages>>>,
     threads: Arc<Mutex<HashMap<ThreadId, ThreadInfo>>>,
     compaction_summaries: Arc<Mutex<HashMap<ThreadId, Vec<CompactionSummary>>>>,
+    /// Received-but-uncommitted inputs per thread, by stage (see the
+    /// pending-inputs notes on [`ConversationStore`]).
+    pending_inputs: Arc<Mutex<HashMap<ThreadId, PendingInputs>>>,
 }
 
 impl InMemoryConversationStore {
@@ -132,6 +137,31 @@ impl InMemoryConversationStore {
             .lock()
             .expect("bug: mutex poisoned")
             .insert(thread_id.to_owned(), info);
+    }
+
+    /// Restore one thread's pending inputs (see the pending-inputs notes on
+    /// [`ConversationStore`]). Returns `true` if the thread already had
+    /// pending inputs, which are replaced.
+    pub fn set_thread_pending_inputs(
+        &self,
+        thread_id: &ThreadId<str>,
+        inputs: PendingInputs,
+    ) -> bool {
+        self.pending_inputs
+            .lock()
+            .expect("bug: mutex poisoned")
+            .insert(thread_id.to_owned(), inputs)
+            .is_some()
+    }
+
+    /// Snapshot one thread's pending inputs.
+    pub fn thread_pending_inputs(&self, thread_id: &ThreadId<str>) -> PendingInputs {
+        self.pending_inputs
+            .lock()
+            .expect("bug: mutex poisoned")
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Snapshot one thread's messages (with the dedup IDs of those that
@@ -305,12 +335,85 @@ impl ConversationStore for InMemoryConversationStore {
         session_id: &ThreadId<str>,
         messages: Vec<(InfinityMessage, Option<String>)>,
     ) -> Result<(), Self::Error> {
+        // Committing an input (its dedup id travels with the message) takes
+        // it out of whichever pending stage it was in.
+        if let Some(pending) = self
+            .pending_inputs
+            .lock()
+            .expect("bug: mutex poisoned")
+            .get_mut(session_id)
+        {
+            let committed = |id: &str| messages.iter().any(|(_, mid)| mid.as_deref() == Some(id));
+            pending.queued.retain(|(_, id)| !committed(id));
+            pending.folded.retain(|(_, id)| !committed(id));
+        }
         let mut store = self.messages.lock().expect("bug: mutex poisoned");
         store
             .entry(session_id.to_owned())
             .or_default()
             .extend(messages);
         Ok(())
+    }
+
+    fn journals_pending_inputs(&self) -> bool {
+        true
+    }
+
+    async fn journal_inputs(
+        &self,
+        thread_id: &ThreadId<str>,
+        inputs: &[(InputMessage, String)],
+    ) -> Result<(), Self::Error> {
+        let mut all = self.pending_inputs.lock().expect("bug: mutex poisoned");
+        let pending = all.entry(thread_id.to_owned()).or_default();
+        for (message, id) in inputs {
+            let known = pending.queued.iter().any(|(_, q)| q == id)
+                || pending.folded.iter().any(|(_, f)| f == id);
+            if !known {
+                pending.queued.push((message.clone(), id.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    async fn journal_folded(
+        &self,
+        thread_id: &ThreadId<str>,
+        entries: &[(InfinityMessage, String)],
+    ) -> Result<(), Self::Error> {
+        let mut all = self.pending_inputs.lock().expect("bug: mutex poisoned");
+        let pending = all.entry(thread_id.to_owned()).or_default();
+        // Folding moves an input out of the queue; the whole unvalidated
+        // tail is recorded, latest record winning.
+        for (_, id) in entries {
+            pending.queued.retain(|(_, q)| q != id);
+        }
+        pending.folded = entries.to_vec();
+        Ok(())
+    }
+
+    async fn discard_input(
+        &self,
+        thread_id: &ThreadId<str>,
+        dedup_id: &str,
+    ) -> Result<(), Self::Error> {
+        if let Some(pending) = self
+            .pending_inputs
+            .lock()
+            .expect("bug: mutex poisoned")
+            .get_mut(thread_id)
+        {
+            pending.queued.retain(|(_, id)| id != dedup_id);
+            pending.folded.retain(|(_, id)| id != dedup_id);
+        }
+        Ok(())
+    }
+
+    async fn pending_inputs(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<PendingInputs, Self::Error> {
+        Ok(self.thread_pending_inputs(thread_id))
     }
 
     async fn is_message_processed(

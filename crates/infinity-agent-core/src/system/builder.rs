@@ -13,7 +13,6 @@ use rap_client::http::HttpClient;
 use rap_client::notifier::RapNotifier;
 
 use super::config::{StaticThreadConfig, ThreadConfigSource};
-use super::defer::DeferQueue;
 use super::local::ChannelSender;
 use super::local::{
     LaunchRegistry, LaunchingSystem, RunningSystem, UnionConfigSource, UnionModelSource,
@@ -87,7 +86,7 @@ where
 /// - [`AgentSystemBuilder::new_local`] creates an internal in-process queue
 ///   ([`ChannelSender`]). [`start`](Self::start) then runs the full
 ///   actor-system-style driver: a router that spawns one worker per thread,
-///   batches inputs, handles interruption, deferral, idling, and
+///   batches inputs, handles interruption, deferred inputs, idling, and
 ///   auto-compaction.
 ///
 /// Tool/prompt configuration is either **static** (the `tools`,
@@ -427,12 +426,12 @@ where
     /// The batch may span multiple threads (`InputMessage::group_id`) — e.g.
     /// an SQS FIFO delivery with a batch size above 1 can interleave several
     /// message groups. `step` partitions the batch by thread (preserving
-    /// arrival order within each), applies the deferral policy per thread,
+    /// arrival order within each), queues each thread's inputs and takes the
+    /// processable ones (see `Thread::take_batch`),
     /// and then joins the per-thread steps: each loads the thread's history
     /// and dedup state from the stores, prepares its inputs into history,
     /// runs at most one completion round, commits durably, and dispatches at
-    /// most one asynchronous tool call. Returns each thread's
-    /// [`StepOutcome`].
+    /// most one tool call. Returns each thread's [`StepOutcome`].
     ///
     /// Nothing is cached between calls — the loaded thread state lives only
     /// for the duration of the call, which is what makes this fit serverless
@@ -442,18 +441,20 @@ where
     /// from their cloneable stores); across processes it is the transport's
     /// job — e.g. SQS FIFO message groups.
     ///
-    /// `defer` is consulted once per thread in the batch; a durable
-    /// [`DeferQueue`] implementation serving multi-thread batches should key
-    /// its storage by `InputMessage::group_id`.
+    /// An input a thread cannot process yet (a synthetic event while an
+    /// active tool call is pending, anything while an uninterruptible one
+    /// is) is left queued — held by the store's pending-input journal
+    /// ([`ConversationStore::journals_pending_inputs`]) for a later step to
+    /// take. A store without a journal has nowhere to hold it, so every
+    /// input is processed as it arrives, accepting the interruption.
     ///
     /// If any thread's step fails, the first error is returned — but only
     /// after every thread's step has run to completion, so one thread's
     /// failure never aborts another's mid-commit.
-    pub async fn step<O: ThreadObserver, D: DeferQueue>(
+    pub async fn step<O: ThreadObserver>(
         &mut self,
         inputs: Vec<(InputMessage, String)>,
         observer: &O,
-        defer: &mut D,
     ) -> Result<Vec<(ThreadId, StepOutcome)>, BoxError> {
         // Partition by thread, preserving arrival order within each thread.
         let mut groups: Vec<(ThreadId, Vec<(InputMessage, String)>)> = Vec::new();
@@ -464,12 +465,12 @@ where
             }
         }
 
-        // Load and filter sequentially (the deferral policy needs exclusive
-        // access to the queue), then run the steps concurrently.
+        // Load and queue sequentially, then run the steps concurrently.
         let mut ready = Vec::new();
         for (thread_id, batch) in groups {
             let thread = Thread::load(self.inner.clone(), thread_id.clone()).await?;
-            let batch = thread.filter_deferrable(batch, defer).await?;
+            thread.enqueue_inputs(batch).await;
+            let batch = thread.take_batch().await?;
             ready.push((thread_id, thread, batch));
         }
 
@@ -478,7 +479,7 @@ where
                 // Keep the cancel sender alive for the duration of the step:
                 // dropping it would signal cancellation.
                 let (_cancel_tx, cancel_rx) = oneshot::channel();
-                let outcome = thread.step_no_defer(batch, observer, cancel_rx).await;
+                let outcome = thread.step(batch, observer, cancel_rx).await;
                 (thread_id, outcome)
             },
         ))
@@ -527,7 +528,6 @@ mod tests {
     use super::*;
     use crate::message::{InputMessage, InputMessageContent, OAuthRequired};
     use crate::stores::{InMemoryConversationStore, InMemoryStateStore};
-    use crate::system::defer::NoDeferral;
     use crate::system::events::AgentEvent;
     use crate::system::local::ChannelSender;
     use crate::system::observer::EventCollector;
@@ -553,11 +553,7 @@ mod tests {
                     let mut system = system;
                     let collector = EventCollector::new();
                     let outcomes = system
-                        .step(
-                            vec![user_text_input("t1", "hello")],
-                            &collector,
-                            &mut NoDeferral,
-                        )
+                        .step(vec![user_text_input("t1", "hello")], &collector)
                         .await
                         .expect("step");
                     (outcomes, collector.take())
@@ -612,7 +608,6 @@ mod tests {
                                 user_text_input("t2", "hello from two"),
                             ],
                             &collector,
-                            &mut NoDeferral,
                         )
                         .await
                         .expect("step");
@@ -688,7 +683,6 @@ mod tests {
                     .step(
                         vec![oauth, user_text_input("t1", "hello")],
                         &collector,
-                        &mut NoDeferral,
                     )
                     .await
                     .expect("step");

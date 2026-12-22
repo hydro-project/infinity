@@ -691,6 +691,172 @@ async fn child_pending_choice_updates_root_session_status() {
         .await;
 }
 
+/// Inputs a thread is holding while a completion streams — here, an event
+/// that arrived mid-stream and was queued behind the round — are journaled
+/// durably as soon as the driver receives them, so a process that dies
+/// while the model is talking leaves them pending, and a daemon restarted
+/// on the same directory restores them into the thread. The input that
+/// started the round was validated by the model's output and committed, so
+/// it is not pending.
+#[tokio::test(flavor = "current_thread")]
+async fn inputs_held_during_a_completion_are_journaled() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (model, mut ctrl) = mock_model();
+            let (model2, _ctrl2) = mock_model();
+            let catalog = two_model_catalog(model, model2).await;
+            let (conv, state, dir) = tmp_stores(model1_ref());
+            conv.ensure_root_thread(ThreadId::from_ref("t1"))
+                .await
+                .expect("ensure root");
+            let (running, mut display_rx, _smap) = start_daemon_system(
+                ThreadId::from_ref("t1"),
+                conv.clone(),
+                state,
+                catalog,
+                vec![],
+            );
+
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "start")
+                .await;
+            let _req = ctrl.next_request().await;
+
+            // The request is in flight: the text is folded into history but
+            // not yet validated by any output, so it is journaled in the
+            // folded stage as the history entry it became.
+            let pending = conv
+                .pending_inputs(ThreadId::from_ref("t1"))
+                .await
+                .expect("pending inputs");
+            assert!(pending.queued.is_empty(), "{pending:?}");
+            assert!(
+                matches!(
+                    pending.folded.as_slice(),
+                    [(
+                        infinity_agent_core::message::InfinityMessage::User {
+                            content: UserContent::Text(t)
+                        },
+                        _
+                    )] if t.text == "start"
+                ),
+                "the folded text must be journaled while unvalidated: {pending:?}"
+            );
+
+            ctrl.send_text("thinking out loud...");
+            loop {
+                if let DaemonMessage::TextChunk { .. } =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), display_rx.recv())
+                        .await
+                        .expect("text chunk timeout")
+                        .expect("display channel closed")
+                {
+                    break;
+                }
+            }
+
+            // An event arrives mid-stream and is queued behind the round.
+            running
+                .send(
+                    tool_result_input(ThreadId::from_ref("t1"), "tc-late", "late result"),
+                    "res-late",
+                )
+                .await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+
+            // The process goes away with the completion still streaming.
+            running.shutdown().await;
+
+            let reopened = PersistentConversationStore::new_with_dir(
+                dir.path().join("threads"),
+                model1_ref(),
+                Arc::new(crate::ids::UuidIdSource),
+            );
+            let pending = reopened
+                .pending_inputs(ThreadId::from_ref("t1"))
+                .await
+                .expect("pending inputs");
+            assert_eq!(
+                pending
+                    .queued
+                    .iter()
+                    .map(|(_, id)| id.as_str())
+                    .collect::<Vec<_>>(),
+                ["res-late"],
+                "the queued event must be pending, the committed text must not: {pending:?}"
+            );
+            assert!(
+                pending.folded.is_empty(),
+                "the text was validated and committed: {pending:?}"
+            );
+            let history = reopened
+                .load_history_up_to(ThreadId::from_ref("t1"), None, None)
+                .await
+                .expect("history");
+            assert!(
+                history.iter().any(|m| matches!(
+                    m,
+                    infinity_agent_core::message::InfinityMessage::User { content: UserContent::Text(t) }
+                        if t.text == "start"
+                )),
+                "the input the model answered is committed: {history:?}"
+            );
+
+            // A daemon restarted on the same directory restores the queued
+            // event into the thread. Nothing runs until the next input; that
+            // input's round then processes the restored event first — here
+            // it is a stale result (its call is not in history), so folding
+            // discards it, which settles its journal entry.
+            let (model, mut ctrl) = mock_model();
+            let (model2, _ctrl2) = mock_model();
+            let catalog = two_model_catalog(model, model2).await;
+            let (running, mut display_rx, _smap) = start_daemon_system(
+                ThreadId::from_ref("t1"),
+                reopened.clone(),
+                infinity_agent_core::stores::InMemoryStateStore::new(),
+                catalog,
+                vec![],
+            );
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(ctrl.try_next_request().is_none(), "nothing resumes by itself");
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "next")
+                .await;
+            let req = ctrl.next_request().await;
+            let history = format!("{:?}", req.chat_history);
+            assert!(history.contains("next"));
+            assert!(
+                !history.contains("late result"),
+                "a stale restored result is not shown to the model: {history}"
+            );
+            ctrl.send_text("ok");
+            ctrl.finish();
+            collect_until_done(&mut display_rx).await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !running.is_idle() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("idle");
+            let pending = reopened
+                .pending_inputs(ThreadId::from_ref("t1"))
+                .await
+                .expect("pending inputs");
+            assert!(
+                pending.is_empty(),
+                "the restored event was settled on fold, the text committed: {pending:?}"
+            );
+            running.shutdown().await;
+        })
+        .await;
+}
+
 /// A callback-style event (a tool result with no live driver) for a session
 /// the user shut down is refused by the stopped-thread policy inside the
 /// router, while the same event for a live session wakes its thread. This

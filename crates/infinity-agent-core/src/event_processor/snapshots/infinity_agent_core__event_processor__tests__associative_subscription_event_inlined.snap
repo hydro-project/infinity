@@ -1,5 +1,5 @@
 ---
-source: crates/infinity-agent-core/src/event_processor.rs
+source: crates/infinity-agent-core/src/event_processor/mod.rs
 expression: hm.history.into_inner()
 ---
 [
@@ -7,17 +7,17 @@ expression: hm.history.into_inner()
     "kind": "user",
     "content": {
       "type": "text",
-      "text": "subscribe"
+      "text": "run command"
     }
   },
   {
     "kind": "tool_call",
     "call": {
-      "id": "tc-sub",
+      "id": "tc-cmd",
       "function": {
-        "name": "subscribe_tool",
+        "name": "execute_command",
         "arguments": {
-          "topic": "events"
+          "command": "make build"
         }
       }
     }
@@ -25,11 +25,11 @@ expression: hm.history.into_inner()
   {
     "kind": "tool_result",
     "result": {
-      "id": "tc-sub",
+      "id": "tc-cmd",
       "content": [
         {
           "type": "text",
-          "text": "subscribed successfully"
+          "text": "Command is still running. Output will be streamed via subscription events."
         }
       ]
     }
@@ -41,22 +41,21 @@ expression: hm.history.into_inner()
       "content": [
         {
           "type": "text",
-          "text": "thread report data"
+          "text": "build output chunk\n[exit code: 0]"
         }
       ]
     },
-    "tool_call_id": "tc-sub",
-    "child_thread_id": "thread-1",
+    "tool_call_id": "tc-cmd",
     "invocation": {
       "id": "[uuid]",
       "function": {
         "name": "receive_event__injected",
         "arguments": {
           "original_args": {
-            "topic": "events"
+            "command": "make build"
           },
-          "original_tool_call_id": "tc-sub",
-          "original_tool_name": "subscribe_tool"
+          "original_tool_call_id": "tc-cmd",
+          "original_tool_name": "execute_command"
         }
       }
     }

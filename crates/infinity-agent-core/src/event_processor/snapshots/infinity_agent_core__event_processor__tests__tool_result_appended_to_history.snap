@@ -1,5 +1,5 @@
 ---
-source: crates/infinity-agent-core/src/event_processor.rs
+source: crates/infinity-agent-core/src/event_processor/mod.rs
 expression: hm.history.into_inner()
 ---
 [
@@ -23,13 +23,15 @@ expression: hm.history.into_inner()
     }
   },
   {
-    "kind": "interrupt"
-  },
-  {
-    "kind": "user",
-    "content": {
-      "type": "text",
-      "text": "actually, never mind"
+    "kind": "tool_result",
+    "result": {
+      "id": "tc-1",
+      "content": [
+        {
+          "type": "text",
+          "text": "tool output"
+        }
+      ]
     }
   }
 ]

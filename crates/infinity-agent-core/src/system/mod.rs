@@ -28,7 +28,6 @@
 
 mod builder;
 mod config;
-mod defer;
 mod events;
 pub mod local;
 mod model;
@@ -37,7 +36,6 @@ mod thread;
 
 pub use builder::{AgentSystem, AgentSystemBuilder, LocalAgentSystem, NoRapHttp};
 pub use config::{StaticThreadConfig, ThreadConfig, ThreadConfigSource};
-pub use defer::{DeferQueue, InMemoryDeferQueue, NoDeferral};
 pub use events::{AgentEvent, ReplaySnapshot, UserChoice};
 pub use model::{ModelSource, ResolvedModel, StaticModel};
 pub use observer::{EventCollector, ThreadObserver};

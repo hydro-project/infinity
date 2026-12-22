@@ -166,6 +166,11 @@ while let Some(event) = thread.recv().await {
 
 `send_user_text` marks the input as user-driven. If a completion is already streaming, the local system will interrupt it, persist the partial turn, and begin a new completion with the latest text. For tool results, timers, and other synthetic inputs, `send` accepts a complete `InputMessage`.
 
+### Durability of Held Inputs
+A thread holds inputs in memory for a while before they are committed as history: behind a streaming completion, held back behind a pending tool call (see [Deferral](./step-mode.md#deferral)), or already folded into history but not yet validated by model output. With a store that journals pending inputs (`ConversationStore::journals_pending_inputs`), every stage is recorded as the thread moves an input through it: `journal_inputs` when the thread takes an input off its channel, `journal_folded` with the history entry it became once it is folded (re-recorded if an overflow rewrites it), and either a commit under the same dedup ID or `discard_input` when it will never be committed (stale, or consumed without a history entry). The in-memory and the on-disk conversation stores both journal; a store that does not journal gets step-mode semantics instead.
+
+Loading a thread reads the journal back (`ConversationStore::pending_inputs`) and restores the stages: folded entries return to the unvalidated history tail exactly as they were folded, and queued inputs return to the queue ahead of anything that arrives later. So an input the thread held when the process died — or when a completion failed and the driver idled out — is not lost. Nothing resumes by itself, though: a restored thread runs its next completion when its next input arrives (user text, a tool result, an event), and that completion sees everything restored. An uninterruptible call left unanswered is treated as an ordinary active call after a restart, so user text settles it as interrupted rather than waiting for a result that may never come.
+
 A handle can outlive the `LaunchingSystem`, so its send methods will return `ChannelSendError` if the system has already shut down.
 
 ## Attaching to an Existing Thread
