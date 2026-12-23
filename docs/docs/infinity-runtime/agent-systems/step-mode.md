@@ -11,7 +11,7 @@ A step-mode system takes your platform's [`InputSender`](../low-level/overview.m
 ```rust
 # use infinity_agent_core::message::InputMessage;
 # use infinity_agent_core::stores::{InMemoryConversationStore, InMemoryStateStore};
-# use infinity_agent_core::system::{AgentSystemBuilder, EventCollector, NoDeferral, StaticModel};
+# use infinity_agent_core::system::{AgentSystemBuilder, EventCollector, StaticModel};
 # use infinity_agent_core::traits::InputSender;
 # #[derive(Clone)]
 # struct SqsSender;
@@ -53,7 +53,7 @@ Once the system is built, the handler body is one call:
 ```rust
 # use infinity_agent_core::message::InputMessage;
 # use infinity_agent_core::stores::{InMemoryConversationStore, InMemoryStateStore};
-# use infinity_agent_core::system::{AgentSystemBuilder, EventCollector, NoDeferral, StaticModel};
+# use infinity_agent_core::system::{AgentSystemBuilder, EventCollector, StaticModel};
 # use infinity_agent_core::traits::InputSender;
 # #[derive(Clone)]
 # struct SqsSender;
@@ -74,9 +74,7 @@ Once the system is built, the handler body is one call:
 #     AgentSystemBuilder::new(conversation_store, state_store, model, sqs_sender).build();
 # let inputs: Vec<(InputMessage, String)> = Vec::new();
 let collector = EventCollector::new();
-let outcomes = system
-    .step(inputs, &collector, &mut NoDeferral)
-    .await?;
+let outcomes = system.step(inputs, &collector).await?;
 
 for (thread_id, event) in collector.take() {
     // turn each thread's events into your platform's output
@@ -88,18 +86,16 @@ for (thread_id, event) in collector.take() {
 # fn main() { infinity_mdtests::run(example()); }
 ```
 
-`inputs` is a `Vec<(InputMessage, String)>`, pairing each message with a stable dedup ID (on SQS, the message ID) so that redeliveries will be absorbed idempotently. The batch may span multiple threads, because an SQS FIFO delivery with a batch size above 1 can interleave several message groups (order is guaranteed only within a group). `step` partitions the batch by thread and runs the per-thread slices concurrently. Each slice loads its thread's history and dedup state from the stores, applies the deferral policy, prepares its inputs into history, runs at most one completion, syncs history durably, and dispatches at most one tool call. Because nothing is cached between calls, the process is free to exit afterwards.
+`inputs` is a `Vec<(InputMessage, String)>`, pairing each message with a stable dedup ID (on SQS, the message ID) so that redeliveries will be absorbed idempotently. The batch may span multiple threads, because an SQS FIFO delivery with a batch size above 1 can interleave several message groups (order is guaranteed only within a group). `step` partitions the batch by thread and runs the per-thread slices concurrently. Each slice loads its thread's history and dedup state from the stores, queues its inputs, takes the processable ones (see [Deferral](#deferral)), prepares them into history, runs at most one completion, syncs history durably, and dispatches at most one tool call. Because nothing is cached between calls, the process is free to exit afterwards.
 
 The observer receives every event as it happens, tagged with the emitting thread. `EventCollector` buffers `(thread_id, event)` pairs for inspection after the slice, which suits a handler that turns each thread's output into a response message; see [Observers](./observers.md) for richer integrations. Each thread's `StepOutcome` reports what happened: `Skipped` means every input was absorbed during preparation (duplicates, events routed to subscribing threads, messages for closed threads), and `Completed` carries the token usage and context window, which a scheduler can use to trigger [compaction](../architecture.md).
 
 Steps must be serialized per thread across calls, because two concurrent steps for the same thread would race each other's history writes. Within a process, `step` takes `&mut self`, so one system instance can only run one call at a time. Across processes, serialization is the transport's contract: SQS FIFO message groups provide it, because Lambda never processes the same group in two invocations concurrently.
 
 ## Deferral
-While a thread waits on a non-passive tool call, subscription events and child reports are held back rather than allowed to interrupt the pending call; while it waits on an [uninterruptible](../architecture.md#uninterruptible-tools) call, every other input is held back, user text included. The `DeferQueue` you pass to `step` decides where held-back inputs wait:
+While a thread waits on a non-passive tool call, subscription events and child reports are held back rather than allowed to interrupt the pending call; while it waits on an [uninterruptible](../architecture.md#uninterruptible-tools) call, every other input is held back, user text included. A held-back input simply stays in the thread's input queue until a later step can process it, so holding one back is only possible when the queue survives the step. That is the conversation store's call: when `ConversationStore::journals_pending_inputs` is true, the store records every queued input as soon as the thread receives it (and tracks it through folding and commit, see [Running Locally](./running-locally.md#durability-of-held-inputs)), and `step` leaves unprocessable inputs queued for a later call. When it is false, as for the DSQL store the Lambda uses today, there is nowhere to hold an input between slices, so every input is processed as it arrives and the interruption is accepted.
 
-- `NoDeferral` processes everything immediately, accepting the interruption. Use it when there is nowhere durable to park events, as in a Lambda today.
-- `InMemoryDeferQueue` holds deferred events in memory. The [local driver](./running-locally.md) uses it, flushing when the tool call settles.
-- Your own `DeferQueue` implementation can park events durably (a database table, a delay queue) for a step-mode platform that wants driver-grade semantics.
+A step-mode platform that wants driver-grade semantics implements the journal on its store: `journal_inputs`, `journal_folded`, `discard_input`, and `pending_inputs`.
 
 ## The Lambda Embedding
 `infinity-agent-lambda` (`src/event_handler.rs`) is the production step-mode application and the reference implementation. An SQS FIFO input queue keyed by thread ID supplies the transport guarantees required by `step`: FIFO ordering within each message group, automatic batching of messages that arrive together, and stable message IDs for deduplication.
@@ -109,7 +105,7 @@ Each invocation builds the stores, model source, tools, sender, and system befor
 ```rust
 # use infinity_agent_core::message::InputMessage;
 # use infinity_agent_core::stores::{InMemoryConversationStore, InMemoryStateStore};
-# use infinity_agent_core::system::{AgentSystemBuilder, EventCollector, NoDeferral, StaticModel};
+# use infinity_agent_core::system::{AgentSystemBuilder, EventCollector, StaticModel};
 # use infinity_agent_core::traits::InputSender;
 # #[derive(Clone)]
 # struct SqsSender;
@@ -150,7 +146,7 @@ let mut system = AgentSystemBuilder::new(
 .build();
 
 let collector = EventCollector::new();
-system.step(inputs, &collector, &mut NoDeferral).await?;
+system.step(inputs, &collector).await?;
 publish_events(collector.take()).await?;
 # Ok(())
 # }

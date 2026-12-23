@@ -23,7 +23,6 @@ use rap_client::http::HttpClient;
 
 use super::sender::ChannelSender;
 use crate::system::builder::SystemInner;
-use crate::system::defer::InMemoryDeferQueue;
 use crate::system::events::AgentEvent;
 use crate::system::observer::ThreadObserver;
 use crate::system::thread::{StepOutcome, Thread, is_user_text_input};
@@ -122,10 +121,6 @@ pub(crate) async fn drive_thread<C, S, H, O>(
         }
     };
 
-    let mut defer = InMemoryDeferQueue::new();
-    // Inputs that queued up while a step was in flight (or were generated
-    // internally, like the auto-compaction trigger).
-    let mut pending_batch: Vec<(InputMessage, String)> = Vec::new();
     let mut compaction_triggered = false;
     let mut total_tokens: u64 = 0;
     // Set when subscribe_rx is closed, so selects stop polling it (a closed
@@ -134,8 +129,12 @@ pub(crate) async fn drive_thread<C, S, H, O>(
 
     let mut in_flight: Option<InFlightStep<'_>> = None;
 
+    // The thread owns every input it holds (see `Thread::enqueue_inputs`
+    // and `Thread::take_batch`); this loop only moves inputs from the
+    // channel into the thread's queue and asks for the next processable
+    // batch, so there is no driver-side copy of the queue to drift.
     loop {
-        let new_inputs: Vec<(InputMessage, String)> = if let Some(flight) = in_flight.as_mut() {
+        if let Some(flight) = in_flight.as_mut() {
             tokio::select! {
                 biased;
 
@@ -144,11 +143,12 @@ pub(crate) async fn drive_thread<C, S, H, O>(
                     handle_step_result(
                         res,
                         &observer,
+                        &thread,
                         &thread_id,
                         &mut total_tokens,
                         &mut compaction_triggered,
-                        &mut pending_batch,
-                    );
+                    )
+                    .await;
                     continue;
                 },
                 first = rx.recv() => {
@@ -169,7 +169,27 @@ pub(crate) async fn drive_thread<C, S, H, O>(
                         batch.push(item);
                     }
 
-                    if batch.iter().any(|(msg, _)| is_user_text_input(msg)) {
+                    let has_user_text = batch.iter().any(|(msg, _)| is_user_text_input(msg));
+                    if has_user_text {
+                        // The marker records the interruption and settles a
+                        // trailing tool call (see `render_history`); it goes
+                        // ahead of the text that caused it.
+                        let marker_id = format!(
+                            "{}-interrupt",
+                            batch
+                                .iter()
+                                .find(|(msg, _)| is_user_text_input(msg))
+                                .expect("bug: user text just found")
+                                .1
+                        );
+                        batch.insert(0, (InputMessage::interrupt(thread_id.to_owned()), marker_id));
+                    }
+                    // Taken off the channel while a completion may run for a
+                    // long time: into the thread's queue (and the journal)
+                    // before anything else.
+                    thread.enqueue_inputs(batch).await;
+
+                    if has_user_text {
                         // User text interrupts the in-flight completion.
                         let res = in_flight
                             .take()
@@ -179,26 +199,14 @@ pub(crate) async fn drive_thread<C, S, H, O>(
                         handle_step_result(
                             res,
                             &observer,
+                            &thread,
                             &thread_id,
                             &mut total_tokens,
                             &mut compaction_triggered,
-                            &mut pending_batch,
-                        );
-
-                        let (mut user_inputs, non_user_inputs): (Vec<_>, Vec<_>) = batch
-                            .into_iter()
-                            .partition(|(msg, _)| is_user_text_input(msg));
-
-                        // The marker records the interruption and settles a
-                        // trailing tool call (see `render_history`).
-                        let marker_id = format!("{}-interrupt", user_inputs[0].1);
-                        let marker = (InputMessage::interrupt(thread_id.to_owned()), marker_id);
-                        user_inputs.insert(0, marker);
-
-                        pending_batch.extend(non_user_inputs);
-                        user_inputs
+                        )
+                        .await;
+                        // Fall through: take the next batch below.
                     } else {
-                        pending_batch.extend(batch);
                         continue;
                     }
                 },
@@ -214,72 +222,33 @@ pub(crate) async fn drive_thread<C, S, H, O>(
                 }
             }
         } else {
-            let mut batch: Vec<(InputMessage, String)> = std::mem::take(&mut pending_batch);
+            let mut batch: Vec<(InputMessage, String)> = Vec::new();
             while let Ok(item) = rx.try_recv() {
                 batch.push(item);
             }
-
-            // Deferred events whose blocking tool call has been resolved must
-            // be processed even if nothing else arrives.
-            let defer_ready = !defer.is_empty() && thread.pending_active_tool_call().is_none();
-
-            if batch.is_empty() && !defer_ready {
-                match check_before_idle(
-                    &mut batch,
-                    &mut rx,
-                    &mut subscribe_rx,
-                    &observer,
-                    &thread,
-                    &thread_id,
-                ) {
-                    IdleDecision::Continue => {
-                        // Input arrived after the initial drain but before the
-                        // synchronous idle check. Keep this driver alive and
-                        // process it instead of publishing a transient idle.
-                    }
-                    IdleDecision::Exit => {
-                        tracing::info!("Thread {} going idle", thread_id);
-                        return;
-                    }
-                    IdleDecision::AwaitInput => {
-                        // Park until something arrives.
-                        loop {
-                            tokio::select! {
-                                biased;
-                                msg = rx.recv() => {
-                                    match msg {
-                                        Some(m) => {
-                                            batch.push(m);
-                                            break;
-                                        }
-                                        None => return,
-                                    }
-                                }
-                                req = subscribe_rx.recv(), if !subscribe_closed => {
-                                    match req {
-                                        Some((req, ack)) => {
-                                            observer.on_subscribe(&thread_id, req, thread.replay_snapshot());
-                                            let _ = ack.send(());
-                                        }
-                                        None => subscribe_closed = true,
-                                    }
-                                }
-                            }
-                        }
-                        while let Ok(item) = rx.try_recv() {
-                            batch.push(item);
-                        }
-                    }
-                }
-            }
-
-            batch
-        };
+            thread.enqueue_inputs(batch).await;
+        }
 
         // Reset the compaction trigger (and the stale token count) once a
         // compaction round-trips — its thread's close report, which this
         // step applies: the next completion reports fresh usage.
-        for (msg, _) in &new_inputs {
+        let batch = match thread.take_batch().await {
+            Ok(batch) => batch,
+            Err(e) => {
+                observer.on_event(
+                    &thread_id,
+                    &AgentEvent::Info {
+                        text: format!("Error: {e}"),
+                    },
+                );
+                // The queue cannot be processed (the thread's configuration
+                // did not resolve); dropping it rather than retrying it on
+                // every pass.
+                thread.discard_queued_inputs().await;
+                continue;
+            }
+        };
+        for (msg, _) in &batch {
             match thread.is_compaction_report(msg).await {
                 Ok(true) => {
                     compaction_triggered = false;
@@ -292,27 +261,65 @@ pub(crate) async fn drive_thread<C, S, H, O>(
                 ),
             }
         }
-
-        let batch = match thread.filter_deferrable(new_inputs, &mut defer).await {
-            Ok(batch) => batch,
-            Err(e) => {
-                observer.on_event(
-                    &thread_id,
-                    &AgentEvent::Info {
-                        text: format!("Error: {e}"),
-                    },
-                );
-                continue;
-            }
-        };
         if batch.is_empty() {
-            // Everything was deferred (or nothing arrived); wait for more input.
+            // Nothing processable right now: the queue is empty, or
+            // everything in it waits on a pending tool call. Wait for more
+            // input, or go idle.
+            let mut batch: Vec<(InputMessage, String)> = Vec::new();
+            match check_before_idle(
+                &mut batch,
+                &mut rx,
+                &mut subscribe_rx,
+                &observer,
+                &thread,
+                &thread_id,
+            ) {
+                IdleDecision::Continue => {
+                    // Input arrived after the drain but before the
+                    // synchronous idle check. Keep this driver alive and
+                    // process it instead of publishing a transient idle.
+                }
+                IdleDecision::Exit => {
+                    tracing::info!("Thread {} going idle", thread_id);
+                    return;
+                }
+                IdleDecision::AwaitInput => {
+                    // Park until something arrives.
+                    loop {
+                        tokio::select! {
+                            biased;
+                            msg = rx.recv() => {
+                                match msg {
+                                    Some(m) => {
+                                        batch.push(m);
+                                        break;
+                                    }
+                                    None => return,
+                                }
+                            }
+                            req = subscribe_rx.recv(), if !subscribe_closed => {
+                                match req {
+                                    Some((req, ack)) => {
+                                        observer.on_subscribe(&thread_id, req, thread.replay_snapshot());
+                                        let _ = ack.send(());
+                                    }
+                                    None => subscribe_closed = true,
+                                }
+                            }
+                        }
+                    }
+                    while let Ok(item) = rx.try_recv() {
+                        batch.push(item);
+                    }
+                }
+            }
+            thread.enqueue_inputs(batch).await;
             continue;
         }
 
         let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
         in_flight = Some(InFlightStep {
-            fut: Box::pin(thread.step_no_defer(batch, &observer, cancel_rx)),
+            fut: Box::pin(thread.step(batch, &observer, cancel_rx)),
             cancel_tx,
         });
     }
@@ -353,7 +360,9 @@ where
             batch.push(item);
         }
         IdleDecision::Continue
-    } else if thread.awaiting_tool_result() {
+    } else if thread.awaiting_tool_result() || thread.has_queued_inputs() {
+        // Inputs still queued are waiting on the pending call's result (see
+        // `Thread::take_batch`); the driver stays resident for it.
         IdleDecision::AwaitInput
     } else {
         // Active subscriptions do not keep the driver resident. Their events
@@ -363,14 +372,18 @@ where
     }
 }
 
-fn handle_step_result(
+async fn handle_step_result<C, S, H>(
     res: Result<StepOutcome, BoxError>,
     observer: &impl ThreadObserver,
+    thread: &Thread<C, S, ChannelSender, H>,
     thread_id: &ThreadId<str>,
     total_tokens: &mut u64,
     compaction_triggered: &mut bool,
-    pending_batch: &mut Vec<(InputMessage, String)>,
-) {
+) where
+    C: ConversationStore + 'static,
+    S: StateStore + 'static,
+    H: HttpClient + 'static,
+{
     match res {
         Ok(StepOutcome::Completed {
             usage,
@@ -399,17 +412,19 @@ fn handle_step_result(
                         text: "✦ Auto-compaction triggered (context > 75%)".to_owned(),
                     },
                 );
-                pending_batch.push((
-                    InputMessage {
-                        content: InputMessageContent::User(UserContent::text("")),
-                        group_id: thread_id.to_owned(),
-                        metadata: None,
-                        synthetic: Some(SyntheticKind::Tagged(TaggedSyntheticKind::Compaction)),
-                        display_as: None,
-                        subscription: false,
-                    },
-                    uuid::Uuid::new_v4().to_string(),
-                ));
+                thread
+                    .enqueue_inputs(vec![(
+                        InputMessage {
+                            content: InputMessageContent::User(UserContent::text("")),
+                            group_id: thread_id.to_owned(),
+                            metadata: None,
+                            synthetic: Some(SyntheticKind::Tagged(TaggedSyntheticKind::Compaction)),
+                            display_as: None,
+                            subscription: false,
+                        },
+                        uuid::Uuid::new_v4().to_string(),
+                    )])
+                    .await;
             }
         }
         Ok(StepOutcome::Skipped) => {}
