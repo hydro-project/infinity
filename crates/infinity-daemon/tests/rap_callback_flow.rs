@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use infinity_agent_core::traits::{ConversationStore, SpawnContext};
+use infinity_agent_core::traits::{ConversationStore, SpawnContext, SpawnKind, ThreadSpawn};
 use infinity_daemon::client_handler::handle_client_channels;
 use infinity_daemon::ids::SequentialIdSource;
 use infinity_daemon::rap_callback;
@@ -281,12 +281,12 @@ async fn session_choice_answers(attached_to_child: bool) {
         for call_id in ["spawn-first", "spawn-second"] {
             children.push(
                 store
-                    .spawn_thread(
+                    .spawn_thread(ThreadSpawn::new(
                         &root.id,
                         rap_protocol::ToolCallId::from_ref(call_id),
-                        false,
+                        SpawnKind::Child,
                         SpawnContext::InheritUpTo(0),
-                    )
+                    ))
                     .await
                     .expect("spawn child thread"),
             );

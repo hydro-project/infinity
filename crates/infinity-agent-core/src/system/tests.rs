@@ -412,6 +412,85 @@ async fn spawn_thread_result_arrives_through_the_queue_and_is_uninterruptible() 
         .await;
 }
 
+/// Re-executing a `spawn_thread` call (what a future crash recovery will do
+/// for an unanswered uninterruptible call) is a no-op: the store resolves the
+/// spawn to the existing child, the re-sent messages dedup against the
+/// originals, and no second child appears.
+#[tokio::test(flavor = "current_thread")]
+async fn re_executing_spawn_thread_does_not_duplicate_the_child() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            use crate::tools::{Tool, ToolContext};
+
+            let (mut running, mut rx, mut ctrl, conv) = start_system(vec![], None);
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "spawn")
+                .await;
+            let _req = ctrl.next_request().await;
+            let args = serde_json::json!({"instructions": "work", "child_of": ["t1"]});
+            ctrl.send_tool_call("tc-spawn", "spawn_thread", args.clone());
+            ctrl.finish();
+            // Parent follow-up, then the child's first round; finish both.
+            let followup = ctrl.next_request().await;
+            assert!(
+                tool_result_texts(&followup)
+                    .iter()
+                    .any(|t| t.contains("successfully spawned"))
+            );
+            ctrl.send_text("noted");
+            ctrl.finish();
+            let _child_req = ctrl.next_request().await;
+            ctrl.send_text("child done");
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+            collect_until_finished(&mut rx).await;
+            wait_idle(&mut running).await;
+            let child = conv
+                .find_spawned_child(ThreadId::from_ref("t1"), "tc-spawn")
+                .expect("the spawn created a child");
+            let child_history_before = conv.thread_messages(&child).unwrap_or_default();
+
+            // Execute the very same call again, as a recovery would.
+            let tool = crate::tools::thread::SpawnThreadTool {
+                conversation_store: conv.clone(),
+            };
+            let context = ToolContext {
+                message_sender: running.sender(),
+                group_id: "t1".into(),
+                callback_url: String::new(),
+                user_id: None,
+                thread_stack: vec!["t1".into()],
+                safe_spawn_point: Some(1),
+                system_prompt: String::new(),
+            };
+            Tool::<ChannelSender>::execute(&tool, args, "tc-spawn".into(), None, &context)
+                .await
+                .expect("re-execute spawn");
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            wait_idle(&mut running).await;
+
+            assert_eq!(
+                conv.find_spawned_child(ThreadId::from_ref("t1"), "tc-spawn")
+                    .as_deref(),
+                Some(&*child),
+                "the repeated spawn must resolve to the same child"
+            );
+            assert_eq!(
+                conv.thread_messages(&child).unwrap_or_default().len(),
+                child_history_before.len(),
+                "the child's history must be untouched by the re-execution"
+            );
+            assert!(
+                ctrl.try_next_request().is_none(),
+                "the re-sent result and seed are duplicates: no round may run"
+            );
+        })
+        .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn user_text_interrupts_active_completion() {
     let local = tokio::task::LocalSet::new();

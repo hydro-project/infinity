@@ -46,7 +46,7 @@ use infinity_agent_core::stores::{
     self as core_stores, CompactionSummary, ThreadInfo, ThreadState,
 };
 use infinity_agent_core::system::UserChoice;
-use infinity_agent_core::traits::{ConversationStore, SpawnContext, StateStore};
+use infinity_agent_core::traits::{ConversationStore, StateStore, ThreadSpawn};
 use infinity_protocol::ModelRef;
 use infinity_provider_protocol::message::Message;
 use serde::{Deserialize, Serialize};
@@ -1144,14 +1144,35 @@ impl ConversationStore for PersistentConversationStore {
             .await?)
     }
 
-    async fn spawn_thread(
-        &self,
-        parent_thread_id: &ThreadId<str>,
-        spawn_tool_call_id: &rap_protocol::ToolCallId<str>,
-        is_for_subscription_event: bool,
-        context: SpawnContext,
-    ) -> Result<ThreadId, MemoryError> {
-        self.ensure_thread_loaded(parent_thread_id)?;
+    async fn spawn_thread(&self, spawn: ThreadSpawn) -> Result<ThreadId, MemoryError> {
+        let parent_thread_id = spawn.parent_thread_id.clone();
+        self.ensure_thread_loaded(&parent_thread_id)?;
+
+        // Idempotency: a spawn that already happened resolves to its child.
+        // Children are reached through the parent's list, which is exactly
+        // the set of children that count as existing (see below).
+        let children = {
+            let extras = self.extras.lock().expect("bug: mutex poisoned");
+            extras
+                .get(&parent_thread_id)
+                .map(|e| e.children.clone())
+                .unwrap_or_default()
+        };
+        for child in children {
+            self.ensure_thread_metadata_loaded(&child)?;
+            if self
+                .core
+                .thread_info(&child)
+                .is_some_and(|info| info.spawn_key.as_deref() == Some(spawn.spawn_key.as_str()))
+            {
+                tracing::info!(
+                    %parent_thread_id, %child, spawn_key = %spawn.spawn_key,
+                    "spawn already happened; returning the existing child"
+                );
+                return Ok(child);
+            }
+        }
+
         let new_id = self.id_source.generate();
         {
             // Hold the load-tracking locks while creating the thread so a
@@ -1161,39 +1182,49 @@ impl ConversationStore for PersistentConversationStore {
 
             // The spawn-order and root-resolution semantics live in the core
             // store; the daemon only picks the ID and layers its extras.
-            self.core.spawn_thread_with_id(
-                &new_id,
-                parent_thread_id,
-                spawn_tool_call_id,
-                is_for_subscription_event,
-                context,
-            );
-            self.core.set_thread_messages(&new_id, Vec::new());
-
+            self.core.spawn_thread_with_id(&new_id, spawn);
             {
                 let mut extras = self.extras.lock().expect("bug: mutex poisoned");
                 // The child inherits the parent's model selection.
                 let parent_model = extras
-                    .get(parent_thread_id)
+                    .get(&parent_thread_id)
                     .map(|e| e.selected_model.clone())
                     .unwrap_or_else(|| self.default_model.clone());
                 extras.insert(new_id.clone(), ThreadExtras::new(parent_model));
-                if let Some(parent) = extras.get_mut(parent_thread_id) {
-                    parent.children.push(new_id.clone());
-                }
             }
 
             loaded.insert(new_id.clone());
             meta_loaded.insert(new_id.clone());
         }
 
-        // The child's identity first (its own file), then the parent's
-        // children list. A crash in between leaves an orphan child file that
-        // nothing references — harmless — rather than a parent pointing at a
-        // child that does not exist.
+        // ── Content before link ──
+        // The child's own files first: its seeded log, then its metadata.
+        // Nothing references the child yet, and a thread is only ever loaded
+        // by walking the hierarchy from the roots, so a crash anywhere up to
+        // here leaves unreferenced files that are never loaded — not a
+        // reachable child missing its seed, and not a child the parent does
+        // not know about.
+        let seed: Vec<ThreadLogEntry> = self
+            .core
+            .thread_messages(&new_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(message, id)| ThreadLogEntry::Message { id, message })
+            .collect();
+        self.append_log(&new_id, &seed)?;
         self.save_thread_metadata(&new_id)?;
-        self.save_thread_metadata(parent_thread_id)?;
-        self.notify_session(parent_thread_id);
+
+        // Only now does the child exist: linking it into the parent's
+        // children list is the single step that makes it reachable, and the
+        // parent's hierarchy is the record a repeated spawn consults above.
+        {
+            let mut extras = self.extras.lock().expect("bug: mutex poisoned");
+            if let Some(parent) = extras.get_mut(&parent_thread_id) {
+                parent.children.push(new_id.clone());
+            }
+        }
+        self.save_thread_metadata(&parent_thread_id)?;
+        self.notify_session(&parent_thread_id);
         Ok(new_id)
     }
 
@@ -1293,16 +1324,6 @@ impl ConversationStore for PersistentConversationStore {
     async fn is_compaction_thread(&self, thread_id: &ThreadId<str>) -> Result<bool, MemoryError> {
         self.ensure_thread_metadata_loaded(thread_id)?;
         Ok(self.core.is_compaction_thread(thread_id).await?)
-    }
-
-    async fn mark_thread_as_compaction(
-        &self,
-        thread_id: &ThreadId<str>,
-    ) -> Result<(), MemoryError> {
-        self.ensure_thread_metadata_loaded(thread_id)?;
-        self.core.mark_thread_as_compaction(thread_id).await?;
-        self.save_thread_metadata(thread_id)?;
-        Ok(())
     }
 
     async fn get_thread_spawn_order(
@@ -1570,7 +1591,7 @@ impl StateStore for PersistentStateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use infinity_agent_core::traits::ConversationStore;
+    use infinity_agent_core::traits::{ConversationStore, SpawnContext, SpawnKind};
     use infinity_provider_protocol::message::{AssistantContent, Message, UserContent};
 
     fn test_model() -> ModelRef {
@@ -1628,6 +1649,193 @@ mod tests {
         })
     }
 
+    // ── Crash-safe spawning ──
+
+    /// Spawning twice with the same identity returns the same child and
+    /// creates nothing new: re-executing a spawn after a crash or a
+    /// redelivered dispatch can never leave the parent with a duplicate.
+    #[tokio::test]
+    async fn spawn_is_idempotent_per_spawn_key() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let store = PersistentConversationStore::new_with_dir(
+            dir.path(),
+            test_model(),
+            Arc::new(crate::ids::UuidIdSource),
+        );
+        store
+            .ensure_root_thread(ThreadId::from_ref("root"))
+            .await
+            .expect("ensure root thread");
+        let spawn = || {
+            ThreadSpawn::new(
+                ThreadId::from_ref("root"),
+                rap_protocol::ToolCallId::from_ref("tc-spawn"),
+                SpawnKind::Child,
+                SpawnContext::InheritUpTo(0),
+            )
+            .with_seed(vec![(user_msg("seed"), None)])
+        };
+
+        let first = store.spawn_thread(spawn()).await.expect("first spawn");
+        let second = store.spawn_thread(spawn()).await.expect("second spawn");
+        assert_eq!(
+            first, second,
+            "the repeated spawn must resolve to the existing child"
+        );
+        assert_eq!(
+            store.get_open_subthreads(ThreadId::from_ref("root")).len(),
+            1,
+            "exactly one child must exist"
+        );
+
+        // A different identity under the same parent is a different child —
+        // this is how one subscription spawns a child per event.
+        let other = store
+            .spawn_thread(
+                ThreadSpawn::new(
+                    ThreadId::from_ref("root"),
+                    rap_protocol::ToolCallId::from_ref("tc-spawn"),
+                    SpawnKind::SubscriptionEvent,
+                    SpawnContext::InheritUpTo(0),
+                )
+                .with_spawn_key("event-1"),
+            )
+            .await
+            .expect("spawn with another key");
+        assert_ne!(other, first);
+    }
+
+    /// The child's seed is written as part of creating it, and the child is
+    /// reachable from a fresh store (a reload) with its seed in place and its
+    /// kind recorded — the spawn is complete before it is linked.
+    #[tokio::test]
+    async fn spawned_child_is_complete_on_reload() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let child = {
+            let store = PersistentConversationStore::new_with_dir(
+                dir.path(),
+                test_model(),
+                Arc::new(crate::ids::UuidIdSource),
+            );
+            store
+                .ensure_root_thread(ThreadId::from_ref("root"))
+                .await
+                .expect("ensure root thread");
+            store
+                .spawn_thread(
+                    ThreadSpawn::new(
+                        ThreadId::from_ref("root"),
+                        rap_protocol::ToolCallId::from_ref("tc-compact"),
+                        SpawnKind::Compaction,
+                        SpawnContext::InheritUpTo(0),
+                    )
+                    .with_seed_fn(|id| vec![(user_msg(&format!("seed for {id}")), None)]),
+                )
+                .await
+                .expect("spawn child")
+        };
+
+        let reloaded = PersistentConversationStore::new_with_dir(
+            dir.path(),
+            test_model(),
+            Arc::new(crate::ids::UuidIdSource),
+        );
+        let children = reloaded.get_session_thread_ids(ThreadId::from_ref("root"));
+        assert!(
+            children.contains(&child),
+            "the child must be reachable from the parent after a reload: {children:?}"
+        );
+        assert!(
+            reloaded
+                .is_compaction_thread(&child)
+                .await
+                .expect("compaction flag"),
+            "the spawn kind is part of the child's identity"
+        );
+        let history = reloaded
+            .load_history_up_to(&child, None, None)
+            .await
+            .expect("load child history");
+        assert!(
+            matches!(
+                history.as_slice(),
+                [InfinityMessage::User { content: UserContent::Text(t) }] if t.text == format!("seed for {child}")
+            ),
+            "the seed (built from the child's id) must be in the child's log: {history:?}"
+        );
+        // And the repeated spawn still resolves to it after the reload.
+        let again = reloaded
+            .spawn_thread(ThreadSpawn::new(
+                ThreadId::from_ref("root"),
+                rap_protocol::ToolCallId::from_ref("tc-compact"),
+                SpawnKind::Compaction,
+                SpawnContext::InheritUpTo(0),
+            ))
+            .await
+            .expect("respawn");
+        assert_eq!(again, child);
+    }
+
+    /// On disk, the child's log and metadata exist before the parent's
+    /// children list references it: a crash between the two leaves an
+    /// unreferenced child that is never loaded, never a known child without
+    /// content. Checked by observing the files a spawn produces.
+    #[tokio::test]
+    async fn spawn_writes_child_content_before_linking_it() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let store = PersistentConversationStore::new_with_dir(
+            dir.path(),
+            test_model(),
+            Arc::new(crate::ids::UuidIdSource),
+        );
+        store
+            .ensure_root_thread(ThreadId::from_ref("root"))
+            .await
+            .expect("ensure root thread");
+        let child = store
+            .spawn_thread(
+                ThreadSpawn::new(
+                    ThreadId::from_ref("root"),
+                    rap_protocol::ToolCallId::from_ref("tc-1"),
+                    SpawnKind::Child,
+                    SpawnContext::InheritUpTo(0),
+                )
+                .with_seed(vec![(user_msg("seed"), None)]),
+            )
+            .await
+            .expect("spawn child");
+
+        // Modification order: child log <= child meta <= parent meta. mtimes
+        // are coarse, so only assert the ordering constraint, not strictness.
+        let mtime = |p: PathBuf| {
+            std::fs::metadata(p)
+                .expect("file exists")
+                .modified()
+                .expect("mtime")
+        };
+        let child_log = mtime(log_path(dir.path(), &child));
+        let child_meta = mtime(meta_path(dir.path(), &child));
+        let parent_meta = mtime(meta_path(dir.path(), ThreadId::from_ref("root")));
+        assert!(child_log <= child_meta && child_meta <= parent_meta);
+
+        // Simulate the crash window: a child whose files exist but which the
+        // parent does not reference is not part of the session.
+        let orphan = ThreadId::from("orphan");
+        std::fs::copy(log_path(dir.path(), &child), log_path(dir.path(), &orphan))
+            .expect("copy log");
+        let reloaded = PersistentConversationStore::new_with_dir(
+            dir.path(),
+            test_model(),
+            Arc::new(crate::ids::UuidIdSource),
+        );
+        let ids = reloaded.get_session_thread_ids(ThreadId::from_ref("root"));
+        assert!(ids.contains(&child));
+        assert!(
+            !ids.contains(&orphan),
+            "an unreferenced child must never be loaded"
+        );
+    }
+
     /// Parent has messages, child spawned at index 2. load_history_with_ancestors
     /// should return parent[0..2] + child messages.
     #[tokio::test]
@@ -1654,12 +1862,12 @@ mod tests {
             .expect("append root messages");
 
         let child = store
-            .spawn_thread(
+            .spawn_thread(ThreadSpawn::new(
                 ThreadId::from_ref("root"),
                 rap_protocol::ToolCallId::from_ref("tc-1"),
-                false,
+                SpawnKind::Child,
                 SpawnContext::InheritUpTo(2),
-            )
+            ))
             .await
             .expect("spawn child thread");
 
@@ -1720,12 +1928,12 @@ mod tests {
             .expect("append root messages");
 
         let child = store
-            .spawn_thread(
+            .spawn_thread(ThreadSpawn::new(
                 ThreadId::from_ref("root"),
                 rap_protocol::ToolCallId::from_ref("tc-1"),
-                false,
+                SpawnKind::Child,
                 SpawnContext::InheritUpTo(1),
-            )
+            ))
             .await
             .expect("spawn child thread");
         store
@@ -1740,12 +1948,12 @@ mod tests {
             .expect("append child messages");
 
         let grandchild = store
-            .spawn_thread(
+            .spawn_thread(ThreadSpawn::new(
                 &child,
                 rap_protocol::ToolCallId::from_ref("tc-2"),
-                false,
+                SpawnKind::Child,
                 SpawnContext::InheritUpTo(2),
-            )
+            ))
             .await
             .expect("spawn grandchild thread");
         store
@@ -1837,12 +2045,12 @@ mod tests {
             .expect("save compaction summary");
 
         let child = store
-            .spawn_thread(
+            .spawn_thread(ThreadSpawn::new(
                 ThreadId::from_ref("root"),
                 rap_protocol::ToolCallId::from_ref("tc-1"),
-                false,
+                SpawnKind::Child,
                 SpawnContext::InheritUpTo(3),
-            )
+            ))
             .await
             .expect("spawn child thread");
         store
@@ -1901,12 +2109,12 @@ mod tests {
             .expect("save later compaction summary");
 
         let child = store
-            .spawn_thread(
+            .spawn_thread(ThreadSpawn::new(
                 ThreadId::from_ref("root"),
                 rap_protocol::ToolCallId::from_ref("tc-1"),
-                false,
+                SpawnKind::Child,
                 SpawnContext::InheritUpTo(5),
-            )
+            ))
             .await
             .expect("spawn child thread");
         store
@@ -1958,12 +2166,12 @@ mod tests {
             .expect("save root compaction summary");
 
         let child = store
-            .spawn_thread(
+            .spawn_thread(ThreadSpawn::new(
                 ThreadId::from_ref("root"),
                 rap_protocol::ToolCallId::from_ref("tc-1"),
-                false,
+                SpawnKind::Child,
                 SpawnContext::InheritUpTo(2),
-            )
+            ))
             .await
             .expect("spawn child thread");
         store
@@ -2072,12 +2280,12 @@ mod tests {
             store.set_total_tokens_used(root, 1234);
             store.set_view(root, "diff", serde_json::json!({"files": 1}));
             let child = store
-                .spawn_thread(
+                .spawn_thread(ThreadSpawn::new(
                     root,
                     rap_protocol::ToolCallId::from_ref("tc-1"),
-                    false,
+                    SpawnKind::Child,
                     SpawnContext::InheritUpTo(3),
-                )
+                ))
                 .await
                 .expect("spawn");
             store
@@ -2509,12 +2717,12 @@ mod tests {
             let store = open_store(dir.path());
             store.ensure_root_thread(root).await.expect("root");
             store
-                .spawn_thread(
+                .spawn_thread(ThreadSpawn::new(
                     root,
                     rap_protocol::ToolCallId::from_ref("tc-1"),
-                    false,
+                    SpawnKind::Child,
                     SpawnContext::Fresh,
-                )
+                ))
                 .await
                 .expect("spawn")
         };

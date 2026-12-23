@@ -19,7 +19,9 @@ use crate::message::{
 };
 use crate::system::AgentEvent;
 use crate::tools::{Tool, ToolContext};
-use crate::traits::{ConversationStore, InputSender, SpawnContext, StateStore};
+use crate::traits::{
+    ConversationStore, InputSender, SpawnContext, SpawnKind, StateStore, ThreadSpawn,
+};
 use infinity_provider_protocol::{ErrorClass, FinalResponse, ModelProvider};
 
 // ── Public types ──
@@ -1178,36 +1180,18 @@ where
         .as_ref()
         .is_some_and(SyntheticKind::is_compaction)
     {
-        let spawn_call_id = ToolCallId::from(uuid::Uuid::new_v4().to_string());
+        // The trigger's dedup id identifies the spawn, so a redelivered
+        // trigger resolves to the same compaction thread.
+        let spawn_call_id = ToolCallId::from(format!("compaction-{message_id}"));
 
         // Compute a safe compaction point: exclude trailing unanswered tool calls
         // from the compaction range so they aren't lost when the compaction is applied.
         let safe_point = current_history.safe_spawn_point();
 
-        let sub_thread_id = conversation_store
-            .spawn_thread(
-                &input_msg.group_id,
-                &spawn_call_id,
-                false,
-                SpawnContext::InheritUpTo(safe_point),
-            )
-            .await
-            .map_err(|e| Box::new(e) as BoxError)?;
-        conversation_store
-            .mark_thread_as_compaction(&sub_thread_id)
-            .await
-            .map_err(|e| Box::new(e) as BoxError)?;
-
-        tracing::info!(
-            "Spawned compaction thread {} for parent {}",
-            sub_thread_id,
-            input_msg.group_id
-        );
-
-        // Write spawn tool call directly to child's store.
-        // No need to prepend an "interrupted" result for trailing tool calls
-        // because the safe_spawn_point already excludes them from the child's
-        // inherited history.
+        // The child's seed is its spawn call. No need to prepend an
+        // "interrupted" result for trailing tool calls because the
+        // safe_spawn_point already excludes them from the child's inherited
+        // history.
         let spawn_tool_call = InfinityMessage::ToolCall {
             call: infinity_provider_protocol::message::ToolCall {
                 id: spawn_call_id.as_str().to_owned(),
@@ -1219,10 +1203,24 @@ where
             },
             display_as: None,
         };
-        conversation_store
-            .append_messages(&sub_thread_id, vec![(spawn_tool_call, None)])
+        let sub_thread_id = conversation_store
+            .spawn_thread(
+                ThreadSpawn::new(
+                    &input_msg.group_id,
+                    &spawn_call_id,
+                    SpawnKind::Compaction,
+                    SpawnContext::InheritUpTo(safe_point),
+                )
+                .with_seed(vec![(spawn_tool_call, None)]),
+            )
             .await
             .map_err(|e| Box::new(e) as BoxError)?;
+
+        tracing::info!(
+            "Spawned compaction thread {} for parent {}",
+            sub_thread_id,
+            input_msg.group_id
+        );
 
         // Send child its instructions via message sender
         let child_msg = InputMessage {
@@ -1393,24 +1391,11 @@ where
             // so the child doesn't inherit them as "interrupted".
             let safe_point = current_history.safe_spawn_point();
 
-            let sub_thread_id = conversation_store
-                .spawn_thread(
-                    &input_msg.group_id,
-                    &original_tool_call_id,
-                    true,
-                    SpawnContext::InheritUpTo(safe_point),
-                )
-                .await
-                .map_err(|e| Box::new(e) as BoxError)?;
-
-            tracing::info!(
-                "Created subthread {} for subscription event in parent {}",
-                sub_thread_id,
-                input_msg.group_id
-            );
-
-            let event_call_id = ToolCallId::from(uuid::Uuid::new_v4().to_string());
-            let spawn_call_id = ToolCallId::from(uuid::Uuid::new_v4().to_string());
+            // The event's dedup id identifies the spawn (one child per
+            // event, even if the event is redelivered); the ids of the
+            // child's synthetic calls derive from it for the same reason.
+            let spawn_call_id = ToolCallId::from(format!("event-{message_id}"));
+            let event_call_id = ToolCallId::from(format!("event-{message_id}-receive"));
 
             let event_content = if let UserContent::ToolResult(mut tool_result) = user_content {
                 tool_result.id = event_call_id.as_str().to_owned();
@@ -1420,72 +1405,97 @@ where
                 return Err("Synthetic subscription event is not a tool result".into());
             };
 
-            // No need to prepend an "interrupted" result for trailing tool calls
-            // because the safe_spawn_point already excludes them from the child's
+            // The child's seed: the synthetic spawn call and its result
+            // (which names the child, so it is built once the store has
+            // chosen the id), then the synthetic event call whose result is
+            // the event itself, sent below. No need to prepend an
+            // "interrupted" result for trailing tool calls because the
+            // safe_spawn_point already excludes them from the child's
             // inherited history.
-            let mut child_messages: Vec<(InfinityMessage, Option<String>)> = Vec::new();
-
-            // Write event + spawn tool calls directly to child's store
-            let event_tool_call = InfinityMessage::ToolCall {
-                call: infinity_provider_protocol::message::ToolCall {
-                    id: event_call_id.as_str().to_owned(),
-                    call_id: None,
-                    function: infinity_provider_protocol::message::ToolFunction {
-                        name: "receive_event__injected".to_owned(),
-                        arguments: serde_json::json!({
-                            "original_tool_name": original_call.function.name,
-                            "original_tool_call_id": original_tool_call_id,
-                            "original_args": original_call.function.arguments,
-                        }),
-                    },
-                },
-                display_as: None,
-            };
-            let spawn_tool_call = InfinityMessage::ToolCall {
-                call: infinity_provider_protocol::message::ToolCall {
-                    id: spawn_call_id.as_str().to_owned(),
-                    call_id: None,
-                    function: infinity_provider_protocol::message::ToolFunction {
-                        name: "spawn_thread".to_owned(),
-                        arguments: serde_json::json!({
-                            "instructions": "Spawning thread to process incoming event."
-                        }),
-                    },
-                },
-                display_as: None,
-            };
-            let spawn_tool_result = InfinityMessage::ToolResult {
-                result: ToolResult {
-                    id: spawn_call_id.as_str().to_owned(),
-                    call_id: None,
-                    content: vec![ToolResultContent::Text(
-                        infinity_provider_protocol::message::Text {
-                            text: format!(
-                                "You are now INSIDE the thread for processing the single event above. Your thread ID is {} and your thread stack is [{}], the parent which is still subscribing is {}. Process the single subscription event above, report to the parent if appropriate, then close the thread after processing this event. Your outputs are NOT VISIBLE to the user, if you want to show them something, send a report to your parent.",
-                                sub_thread_id,
-                                current_history
-                                    .get_thread_stack()
-                                    .iter()
-                                    .chain(std::iter::once(&sub_thread_id))
-                                    .map(|t| format!("\"{t}\""))
-                                    .collect::<Vec<_>>()
-                                    .join(", "),
-                                input_msg.group_id
-                            ),
+            let parent_stack = current_history.get_thread_stack();
+            let parent_id = input_msg.group_id.clone();
+            let seed = {
+                let spawn_call_id = spawn_call_id.clone();
+                let event_call_id = event_call_id.clone();
+                let original_tool_call_id = original_tool_call_id.clone();
+                let original_call = original_call.clone();
+                move |sub_thread_id: &ThreadId<str>| {
+                    let event_tool_call = InfinityMessage::ToolCall {
+                        call: infinity_provider_protocol::message::ToolCall {
+                            id: event_call_id.as_str().to_owned(),
+                            call_id: None,
+                            function: infinity_provider_protocol::message::ToolFunction {
+                                name: "receive_event__injected".to_owned(),
+                                arguments: serde_json::json!({
+                                    "original_tool_name": original_call.function.name,
+                                    "original_tool_call_id": original_tool_call_id,
+                                    "original_args": original_call.function.arguments,
+                                }),
+                            },
                         },
-                    )],
-                },
-                display_segments: None,
+                        display_as: None,
+                    };
+                    let spawn_tool_call = InfinityMessage::ToolCall {
+                        call: infinity_provider_protocol::message::ToolCall {
+                            id: spawn_call_id.as_str().to_owned(),
+                            call_id: None,
+                            function: infinity_provider_protocol::message::ToolFunction {
+                                name: "spawn_thread".to_owned(),
+                                arguments: serde_json::json!({
+                                    "instructions": "Spawning thread to process incoming event."
+                                }),
+                            },
+                        },
+                        display_as: None,
+                    };
+                    let spawn_tool_result = InfinityMessage::ToolResult {
+                        result: ToolResult {
+                            id: spawn_call_id.as_str().to_owned(),
+                            call_id: None,
+                            content: vec![ToolResultContent::Text(
+                                infinity_provider_protocol::message::Text {
+                                    text: format!(
+                                        "You are now INSIDE the thread for processing the single event above. Your thread ID is {} and your thread stack is [{}], the parent which is still subscribing is {}. Process the single subscription event above, report to the parent if appropriate, then close the thread after processing this event. Your outputs are NOT VISIBLE to the user, if you want to show them something, send a report to your parent.",
+                                        sub_thread_id,
+                                        parent_stack
+                                            .iter()
+                                            .chain(std::iter::once(&sub_thread_id.to_owned()))
+                                            .map(|t| format!("\"{t}\""))
+                                            .collect::<Vec<_>>()
+                                            .join(", "),
+                                        parent_id
+                                    ),
+                                },
+                            )],
+                        },
+                        display_segments: None,
+                    };
+                    vec![
+                        (spawn_tool_call, None),
+                        (spawn_tool_result, None),
+                        (event_tool_call, None),
+                    ]
+                }
             };
-            child_messages.extend(vec![
-                (spawn_tool_call, None),
-                (spawn_tool_result, None),
-                (event_tool_call, None),
-            ]);
-            conversation_store
-                .append_messages(&sub_thread_id, child_messages)
+            let sub_thread_id = conversation_store
+                .spawn_thread(
+                    ThreadSpawn::new(
+                        &input_msg.group_id,
+                        &original_tool_call_id,
+                        SpawnKind::SubscriptionEvent,
+                        SpawnContext::InheritUpTo(safe_point),
+                    )
+                    .with_spawn_key(spawn_call_id.as_str())
+                    .with_seed_fn(seed),
+                )
                 .await
                 .map_err(|e| Box::new(e) as BoxError)?;
+
+            tracing::info!(
+                "Created subthread {} for subscription event in parent {}",
+                sub_thread_id,
+                input_msg.group_id
+            );
 
             // Send child its instructions via message sender
             let child_msg = InputMessage {
@@ -5037,16 +5047,8 @@ mod tests {
         ) -> Result<bool, Self::Error> {
             self.inner.is_message_processed(t, id).await
         }
-        async fn spawn_thread(
-            &self,
-            parent: &ThreadId<str>,
-            call: &ToolCallId<str>,
-            is_event: bool,
-            context: SpawnContext,
-        ) -> Result<ThreadId, Self::Error> {
-            self.inner
-                .spawn_thread(parent, call, is_event, context)
-                .await
+        async fn spawn_thread(&self, spawn: ThreadSpawn) -> Result<ThreadId, Self::Error> {
+            self.inner.spawn_thread(spawn).await
         }
         async fn is_thread_closed(&self, t: &ThreadId<str>) -> Result<bool, Self::Error> {
             self.inner.is_thread_closed(t).await
@@ -5074,9 +5076,6 @@ mod tests {
             t: &ThreadId<str>,
         ) -> Result<Vec<(ThreadId, i64)>, Self::Error> {
             self.inner.get_ancestor_chain(t).await
-        }
-        async fn mark_thread_as_compaction(&self, t: &ThreadId<str>) -> Result<(), Self::Error> {
-            self.inner.mark_thread_as_compaction(t).await
         }
         async fn is_compaction_thread(&self, t: &ThreadId<str>) -> Result<bool, Self::Error> {
             self.inner.is_compaction_thread(t).await
