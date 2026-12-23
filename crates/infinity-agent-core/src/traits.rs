@@ -369,7 +369,7 @@ pub trait ConversationStore: Send + Sync + Clone {
     //   placeholder replacement is recorded by folding again.
     // * **Committed**: the [`append_messages`](Self::append_messages) that
     //   carries the input's dedup id settles it.
-    // * **Gone** (dropped on overflow, consumed without
+    // * **Gone** (dropped on overflow, discarded by a stop, consumed without
     //   a history entry, stale): [`discard_input`](Self::discard_input).
     //
     // Loading a thread (`HistoryManager::new_with_history`) reads the
@@ -482,6 +482,18 @@ pub trait ConversationStore: Send + Sync + Clone {
         &self,
         thread_id: &ThreadId<str>,
     ) -> Result<Option<(ThreadId, ToolCallId)>, Self::Error>;
+
+    /// The direct children of `thread_id` that have not been closed (in no
+    /// particular order). Includes subscription-event and compaction
+    /// threads: the runtime uses this to propagate a recursive interrupt (see
+    /// [`TaggedSyntheticKind::InterruptRecursively`]) to every thread that
+    /// may still be working.
+    ///
+    /// [`TaggedSyntheticKind::InterruptRecursively`]: crate::message::TaggedSyntheticKind::InterruptRecursively
+    async fn get_open_child_threads(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<Vec<ThreadId>, Self::Error>;
 
     async fn get_ancestor_chain(
         &self,

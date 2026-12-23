@@ -13,6 +13,7 @@ use futures_util::stream::FuturesUnordered;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use crate::event_processor;
 use crate::message::InputMessage;
 use crate::traits::{ConversationStore, InputSender, StateStore};
 use rap_client::http::HttpClient;
@@ -104,6 +105,17 @@ impl<Sub: Send + 'static> RunningSystem<Sub> {
     /// Convenience: send plain user text to a thread.
     pub async fn send_user_text(&self, thread_id: &ThreadId<str>, text: impl Into<String>) {
         let msg = InputMessage::user_text(thread_id.to_owned(), text);
+        self.send(msg, &uuid::Uuid::new_v4().to_string()).await
+    }
+
+    /// Convenience: stop a thread and its whole subtree. The thread's
+    /// in-flight completion is cancelled (its partial turn kept), a pending
+    /// tool call is settled as interrupted, queued events are dropped, and
+    /// the same happens to every open descendant; the threads then idle out
+    /// until user text resumes them. See
+    /// [`TaggedSyntheticKind::InterruptRecursively`](crate::message::TaggedSyntheticKind::InterruptRecursively).
+    pub async fn interrupt_recursively(&self, thread_id: &ThreadId<str>) {
+        let msg = InputMessage::interrupt_recursively(thread_id.to_owned());
         self.send(msg, &uuid::Uuid::new_v4().to_string()).await
     }
 
@@ -264,6 +276,10 @@ async fn route_loop<C, S, H, O, F>(
         let msg: Option<RoutedMessage<O::SubscribeRequest>> = tokio::select! {
             biased;
             _ = shutdown.cancelled() => None,
+            // Route input before polling the drivers so that an interrupt
+            // reaches its driver ahead of any model output the driver would
+            // otherwise consume in the same poll (see `drive_thread`).
+            msg = input_rx.recv() => msg.map(|(m, id)| RoutedMessage::Input(Box::new(m), id)),
             exited = drivers.next(), if !drivers.is_empty() => {
                 let exited: ThreadId = exited.expect("bug: drivers is empty");
                 // Only remove the exited driver's own entry: if the thread
@@ -273,7 +289,6 @@ async fn route_loop<C, S, H, O, F>(
                 }
                 continue;
             }
-            msg = input_rx.recv() => msg.map(|(m, id)| RoutedMessage::Input(Box::new(m), id)),
             req = subscribe_rx.recv(), if !subscribe_closed => {
                 match req {
                     Some((thread_id, req, ack)) => Some(RoutedMessage::Subscribe(thread_id, req, ack)),
@@ -305,6 +320,28 @@ async fn route_loop<C, S, H, O, F>(
                 continue;
             }
             workers.remove(&thread_id);
+        }
+
+        // A recursive interrupt for a thread with no live driver: the thread
+        // itself has nothing in flight to cancel (a thread waiting on a tool
+        // result keeps its driver), so waking it would only load its history
+        // to relay the interrupt — and count as activity for the embedding.
+        // Relay it to the open children from here instead; a live child
+        // cancels its work, an idle one relays further.
+        if let RoutedMessage::Input(input, dedup_id) = &msg
+            && input.is_interrupt_recursively()
+        {
+            if let Err(e) = event_processor::interrupt_child_threads(
+                &thread_id,
+                dedup_id,
+                &inner.conversation_store,
+                &inner.sender,
+            )
+            .await
+            {
+                tracing::warn!(%thread_id, "could not relay interrupt to child threads: {e}");
+            }
+            continue;
         }
 
         // Admission: event-style input cannot create or resume a thread. User

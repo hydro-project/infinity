@@ -293,10 +293,10 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
             } => None,
             _ => message.tool_result(),
         };
-        let interrupts_tool_call = match answers_call {
+        match answers_call {
             None => self.interrupt_pending_tool_call(&message),
             Some(tool_result) => match self.match_tool_result(&tool_result.id) {
-                ToolResultMatch::Unanswered => false,
+                ToolResultMatch::Unanswered => {}
                 ToolResultMatch::AlreadyAnswered => {
                     tracing::info!(
                         "Tool call {} already processed, ignoring duplicate",
@@ -312,11 +312,18 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
                     return false;
                 }
             },
-        };
+        }
 
-        if interrupts_tool_call && matches!(message, InfinityMessage::Interrupt) {
-            // The incoming marker is the one settling the call; same
-            // reasoning as in `interrupt_pending_tool_call`.
+        if matches!(message, InfinityMessage::Interrupt)
+            && self.unvalidated_items.borrow().is_empty()
+        {
+            // The marker is the user's doing and can never be the overflow
+            // cause, and the tail it extends is committed (a settled tool
+            // call, or a cancelled round whose inputs the model's output
+            // validated), so commit it known-safe: a stop stays durable even
+            // if nothing ever follows it. When unvalidated inputs precede it
+            // (the cancelled round produced no output) it rides along with
+            // them instead; see `interrupt_pending_tool_call`.
             self.append_known_safe(message, Some(dedup_id));
         } else {
             self.append_unvalidated(message, dedup_id);
@@ -353,9 +360,9 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
     }
 
     /// If the last history entry is an unanswered tool call, the incoming
-    /// item interrupts it: record the call for cancellation and return
-    /// `true`. (A tool call at the tail is unanswered by construction: its
-    /// result would have been appended after it.)
+    /// item interrupts it: record the call for cancellation. (A tool call at
+    /// the tail is unanswered by construction: its result would have been
+    /// appended after it.)
     ///
     /// How the interruption is *recorded* depends on who caused it:
     ///
@@ -377,11 +384,13 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
     ///   dies before the event is validated, the persisted history ends on
     ///   the bare tool call, which correctly reads as "in flight" to a
     ///   future resume rather than as a deliberate stop.
-    /// * An incoming **interrupt marker** is appended by the caller (known-
-    ///   safe when it settles a call, otherwise unvalidated; see
-    ///   [`Self::drop_unvalidated_user_inputs`] for how it survives either
-    ///   way).
-    fn interrupt_pending_tool_call(&self, incoming: &InfinityMessage) -> bool {
+    /// * An incoming **interrupt marker** (a runtime-injected interrupt, or
+    ///   the user's stop) is appended by the caller: known-safe whenever no
+    ///   unvalidated inputs precede it — which is always the case when it
+    ///   settles a call — otherwise unvalidated, riding along with those
+    ///   inputs (see [`Self::drop_unvalidated_user_inputs`] for how it
+    ///   survives an overflow either way).
+    fn interrupt_pending_tool_call(&self, incoming: &InfinityMessage) {
         let last_call = self.history.borrow().last().and_then(|m| {
             if let InfinityMessage::ToolCall { call, .. } = m {
                 Some(call.clone())
@@ -390,7 +399,7 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
             }
         });
         let Some(tool_call) = last_call else {
-            return false;
+            return;
         };
         tracing::info!("Tool call {} interrupted by incoming message", tool_call.id);
         self.interrupted_tool_calls
@@ -399,7 +408,6 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
         if matches!(incoming, InfinityMessage::User { .. }) {
             self.append_known_safe(InfinityMessage::Interrupt, None);
         }
-        true
     }
 
     /// Buffer a streamed assistant chunk for the current turn. The chunk is
@@ -677,7 +685,7 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
     }
 
     /// Move a pending input to *gone*: it will never be committed (dropped
-    /// on overflow, consumed without a history entry,
+    /// on overflow, discarded by a stop, consumed without a history entry,
     /// or stale). Best-effort: a failure leaves a stale pending entry, which
     /// is logged, not fatal.
     pub async fn discard_input(&self, dedup_id: &str) {
@@ -1666,6 +1674,12 @@ mod tests {
             t: &ThreadId<str>,
         ) -> Result<Option<(ThreadId, ToolCallId)>, Self::Error> {
             self.inner.get_thread_parent_info(t).await
+        }
+        async fn get_open_child_threads(
+            &self,
+            t: &ThreadId<str>,
+        ) -> Result<Vec<ThreadId>, Self::Error> {
+            self.inner.get_open_child_threads(t).await
         }
         async fn get_ancestor_chain(
             &self,

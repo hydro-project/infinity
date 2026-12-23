@@ -2,7 +2,8 @@
 //!
 //! One driver owns one thread: it batches inputs from the thread's
 //! channel, runs [`Thread::step`]s, interrupts an in-flight completion when
-//! user text arrives, defers synthetic events while a tool call is pending,
+//! user text arrives, stops the thread (and, through it, its subtree) on a
+//! recursive interrupt, defers synthetic events while a tool call is pending,
 //! triggers auto-compaction, and idles out when there is nothing left to
 //! wait for. The [router](super::router) respawns a driver when new input
 //! arrives for an idle thread.
@@ -138,19 +139,12 @@ pub(crate) async fn drive_thread<C, S, H, O>(
             tokio::select! {
                 biased;
 
-                res = &mut flight.fut => {
-                    in_flight = None;
-                    handle_step_result(
-                        res,
-                        &observer,
-                        &thread,
-                        &thread_id,
-                        &mut total_tokens,
-                        &mut compaction_triggered,
-                    )
-                    .await;
-                    continue;
-                },
+                // Inputs are polled before the step so that an interrupt
+                // (user text, or a stop) takes effect before any further
+                // model output is consumed — in particular before a tool
+                // call the stream may carry next (such as spawning a child)
+                // is dispatched. A step that has already completed is simply
+                // observed one iteration later.
                 first = rx.recv() => {
                     let Some(first) = first else {
                         // Input channel closed — the system is shutting down.
@@ -170,10 +164,12 @@ pub(crate) async fn drive_thread<C, S, H, O>(
                     }
 
                     let has_user_text = batch.iter().any(|(msg, _)| is_user_text_input(msg));
-                    if has_user_text {
+                    let has_stop = batch.iter().any(|(msg, _)| msg.is_interrupt_recursively());
+                    if has_user_text && !has_stop {
                         // The marker records the interruption and settles a
                         // trailing tool call (see `render_history`); it goes
-                        // ahead of the text that caused it.
+                        // ahead of the text that caused it. (A stop folds its
+                        // own marker.)
                         let marker_id = format!(
                             "{}-interrupt",
                             batch
@@ -189,8 +185,8 @@ pub(crate) async fn drive_thread<C, S, H, O>(
                     // before anything else.
                     thread.enqueue_inputs(batch).await;
 
-                    if has_user_text {
-                        // User text interrupts the in-flight completion.
+                    if has_user_text || has_stop {
+                        // User text and stops interrupt the in-flight completion.
                         let res = in_flight
                             .take()
                             .expect("bug: in-flight step missing during interrupt")
@@ -209,6 +205,19 @@ pub(crate) async fn drive_thread<C, S, H, O>(
                     } else {
                         continue;
                     }
+                },
+                res = &mut flight.fut => {
+                    in_flight = None;
+                    handle_step_result(
+                        res,
+                        &observer,
+                        &thread,
+                        &thread_id,
+                        &mut total_tokens,
+                        &mut compaction_triggered,
+                    )
+                    .await;
+                    continue;
                 },
                 req = subscribe_rx.recv(), if !subscribe_closed => {
                     match req {

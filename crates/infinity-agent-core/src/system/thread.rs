@@ -345,6 +345,13 @@ where
     /// to hold a deferred input, so everything is processable and the
     /// interruption is accepted — the step-mode behaviour until events are
     /// journaled durably on that platform.
+    ///
+    /// A **stop** (an [`InterruptRecursively`](TaggedSyntheticKind::InterruptRecursively))
+    /// in the processable set discards everything else queued — before or
+    /// after it, processable or not — except the pending call's own result
+    /// (it arrived before the stop and answers the call) and user text
+    /// queued *after* the stop (the user resuming the thread). The
+    /// discarded inputs leave the journal too.
     pub async fn take_batch(&self) -> Result<Vec<(InputMessage, String)>, BoxError> {
         let queued = self.history.queued();
         if queued.is_empty() {
@@ -405,6 +412,49 @@ where
                         processable.push((msg, id));
                     }
                 }
+            }
+        }
+
+        // A stop decides what else survives (see the doc comment).
+        if let Some(stop) = processable
+            .iter()
+            .rposition(|(msg, _)| msg.is_interrupt_recursively())
+        {
+            tracing::info!(thread_id = %self.history.thread_id, "stopping thread and its open children");
+            let pending_call_id = self.pending_tool_call().map(|(id, _)| id);
+            let (kept, dropped): (Vec<_>, Vec<_>) =
+                processable
+                    .into_iter()
+                    .enumerate()
+                    .partition(|(i, (msg, _))| {
+                        *i == stop
+                            || (*i > stop && is_user_text_input(msg))
+                            || (*i < stop
+                                && pending_call_id
+                                    .as_deref()
+                                    .is_some_and(|id| is_tool_result_for(msg, id)))
+                    });
+            processable = kept.into_iter().map(|(_, input)| input).collect();
+            // Everything else still queued (unprocessable inputs included)
+            // goes too.
+            let kept_ids: Vec<&str> = processable.iter().map(|(_, id)| id.as_str()).collect();
+            let mut dropped: Vec<(InputMessage, String)> =
+                dropped.into_iter().map(|(_, input)| input).collect();
+            let dropped_ids: Vec<String> = dropped.iter().map(|(_, id)| id.clone()).collect();
+            dropped.extend(
+                self.history.queued().into_iter().filter(|(_, id)| {
+                    !kept_ids.contains(&id.as_str()) && !dropped_ids.contains(id)
+                }),
+            );
+            if !dropped.is_empty() {
+                tracing::info!(
+                    thread_id = %self.history.thread_id,
+                    "dropping {} queued input(s) on stop",
+                    dropped.len()
+                );
+            }
+            for (_, id) in &dropped {
+                self.history.discard_input(id).await;
             }
         }
 
@@ -570,6 +620,19 @@ where
                 config.extra_system_prompt.as_deref(),
             ));
 
+        // A stop that no user text follows ends the step after the prepare
+        // phase: whatever was folded ahead of it (an uninterruptible call's
+        // result, say) is in history, but no completion runs on it.
+        let resumes = match inputs
+            .iter()
+            .rposition(|(msg, _)| msg.is_interrupt_recursively())
+        {
+            Some(stop) => inputs[stop + 1..]
+                .iter()
+                .any(|(msg, _)| is_user_text_input(msg)),
+            None => true,
+        };
+
         // ── Prepare phase: fold each input into history ──
         let mut any_ready = false;
         for (input_msg, message_id) in inputs {
@@ -613,9 +676,13 @@ where
             }
         }
 
-        if !any_ready {
+        if !any_ready || !resumes {
             // Fresh inputs stay unvalidated — and unpersisted — until a
-            // completion produces model output for them.
+            // completion produces model output for them. After a stop that
+            // is where they stay: a resident driver idles out and they are
+            // gone with it, so a stopped thread resumes from its committed
+            // history. (Journaling inputs durably at enqueue will let a
+            // resume replay them instead.)
             return Ok(StepOutcome::Skipped);
         }
 

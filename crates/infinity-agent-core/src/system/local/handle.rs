@@ -107,6 +107,16 @@ impl ThreadHandle {
         self.send(msg, &uuid::Uuid::new_v4().to_string()).await
     }
 
+    /// Stop the thread and its whole subtree: cancel the in-flight
+    /// completion (keeping its partial turn), settle a pending tool call as
+    /// interrupted, drop queued events, and do the same to every open
+    /// descendant. The threads then idle out until user text resumes them.
+    /// See [`TaggedSyntheticKind::InterruptRecursively`](crate::message::TaggedSyntheticKind::InterruptRecursively).
+    pub async fn interrupt_recursively(&self) -> Result<(), ChannelSendError> {
+        let msg = InputMessage::interrupt_recursively(self.thread_id.clone());
+        self.send(msg, &uuid::Uuid::new_v4().to_string()).await
+    }
+
     /// Send an input message to the thread. The message's `group_id` is
     /// overwritten with this handle's thread ID; `dedup_id` should be stable
     /// across redeliveries of the same message.

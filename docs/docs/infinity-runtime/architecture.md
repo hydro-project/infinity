@@ -65,6 +65,8 @@ flowchart TD
 
 Unknown tool names are dispatched too: `execute_action` answers them with an error result through the same queue, so a hallucinated tool call costs one extra completion rather than a stuck conversation.
 
+A stop (see [stopping a thread tree](./agent-systems/running-locally.md#sending-input-and-receiving-events)) obeys the same rule: it waits for a pending uninterruptible call's result, then stops the thread without another round. An interrupt that is already pending when the stream reaches a tool call wins instead — the call is never dispatched, so a user who stopped the agent never gets a child thread spawned behind their back.
+
 ## Turns and durability
 
 Streaming output is buffered in a **turn buffer** and is only committed when the turn completes, either because the model finishes without a tool call or because a tool call ends the turn. If the stream errors mid-turn, the buffer is discarded and the completion retries, so half-streamed assistant messages will never reach storage. When a tool call ends a turn, the runtime flushes the buffer *before* dispatching the invocation, which guarantees that the call is durable in history before its result can possibly arrive.

@@ -484,6 +484,18 @@ impl ConversationStore for InMemoryConversationStore {
         }))
     }
 
+    async fn get_open_child_threads(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<Vec<ThreadId>, Self::Error> {
+        let threads = self.threads.lock().expect("bug: mutex poisoned");
+        Ok(threads
+            .iter()
+            .filter(|(_, info)| !info.closed && info.parent_thread_id.as_deref() == Some(thread_id))
+            .map(|(id, _)| id.clone())
+            .collect())
+    }
+
     async fn get_ancestor_chain(
         &self,
         thread_id: &ThreadId<str>,

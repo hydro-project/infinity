@@ -361,37 +361,41 @@ async fn spawn_thread_result_arrives_through_the_queue_and_is_uninterruptible() 
                 serde_json::json!({"instructions": "work", "child_of": ["t1"]}),
             );
             ctrl.finish();
-            // Text sent right behind the spawn: it must wait for the result.
+            collect_until_finished(&mut rx).await;
+            // Text sent while the spawn call is pending. Whether it lands in
+            // the same batch as the result or interrupts the round the
+            // result started, it must never settle the spawn call: the
+            // result is folded, and the text follows it.
             running
                 .send_user_text(ThreadId::from_ref("t1"), "also this")
                 .await;
 
-            // The parent's follow-up carries the spawn result and then the
-            // text, in that order; the child's first round follows.
-            let followup = ctrl.next_request().await;
-            assert!(
-                tool_result_texts(&followup)
+            // Drive the parent (and the child) until the parent has seen the
+            // text; answer every round briefly.
+            let mut parent_saw_text = false;
+            let mut child_seen = false;
+            while !(parent_saw_text && child_seen) {
+                let req = ctrl.next_request().await;
+                let is_child = tool_result_texts(&req)
                     .iter()
-                    .any(|t| t.contains("successfully spawned"))
-            );
-            assert_eq!(
-                followup.chat_history.last(),
-                Some(&infinity_provider_protocol::message::Message::User {
-                    content: vec![UserContent::text("also this")]
-                })
-            );
-            ctrl.send_text("noted");
-            ctrl.finish();
-            let child_req = ctrl.next_request().await;
-            assert!(
-                tool_result_texts(&child_req)
-                    .iter()
-                    .any(|t| t.contains("You are now INSIDE"))
-            );
-            ctrl.send_text("child done");
-            ctrl.finish();
-            collect_until_finished(&mut rx).await;
-            collect_until_finished(&mut rx).await;
+                    .any(|t| t.contains("You are now INSIDE"));
+                if is_child {
+                    child_seen = true;
+                    ctrl.send_text("child done");
+                } else {
+                    assert!(
+                        tool_result_texts(&req)
+                            .iter()
+                            .any(|t| t.contains("successfully spawned")),
+                        "the parent must see the spawn result in every round after it"
+                    );
+                    if format!("{:?}", req.chat_history).contains("also this") {
+                        parent_saw_text = true;
+                    }
+                    ctrl.send_text("noted");
+                }
+                ctrl.finish();
+            }
             wait_idle(&mut running).await;
 
             let stored = conv
@@ -539,6 +543,342 @@ async fn user_text_interrupts_active_completion() {
         .await;
 }
 
+// ── Recursive interrupts (stopping the agent) ──
+
+/// A stop while a completion is streaming cancels it, keeps the partial
+/// turn, and idles the thread without another round — even though the model
+/// stream goes on to produce a tool call. User text later resumes the thread
+/// with the interruption recorded.
+#[tokio::test(flavor = "current_thread")]
+async fn stop_cancels_streaming_completion_and_idles() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (mut running, mut rx, mut ctrl, conv) = start_system(vec![], None);
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "first")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_text("partial...");
+            loop {
+                if let Evt::E(AgentEvent::TextChunk { .. }) = next_evt(&mut rx).await {
+                    break;
+                }
+            }
+
+            running
+                .interrupt_recursively(ThreadId::from_ref("t1"))
+                .await;
+            // The stream carries on: a spawn that must never be executed.
+            ctrl.send_tool_call(
+                "tc-spawn",
+                "spawn_thread",
+                serde_json::json!({"instructions": "go", "child_of": ["t1"]}),
+            );
+            ctrl.finish();
+
+            collect_until_finished(&mut rx).await; // the cancelled round
+            wait_idle(&mut running).await;
+            assert!(
+                ctrl.try_next_request().is_none(),
+                "a stopped thread must not start another round"
+            );
+            let stored = conv
+                .thread_messages(ThreadId::from_ref("t1"))
+                .unwrap_or_default();
+            assert!(
+                stored.iter().any(|(m, _)| matches!(
+                    m,
+                    crate::message::InfinityMessage::Assistant { content, .. }
+                        if format!("{content:?}").contains("partial...")
+                )),
+                "the partial turn must be persisted: {stored:?}"
+            );
+            assert!(
+                !stored
+                    .iter()
+                    .any(|(m, _)| matches!(m, crate::message::InfinityMessage::ToolCall { .. })),
+                "no tool call may be executed after the stop: {stored:?}"
+            );
+
+            // User text resumes the thread; the model sees the interruption.
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "resume")
+                .await;
+            let req2 = ctrl.next_request().await;
+            assert_eq!(
+                req2.chat_history.last(),
+                Some(&infinity_provider_protocol::message::Message::User {
+                    content: vec![UserContent::text("<interrupt>resume")]
+                })
+            );
+            ctrl.send_text("back");
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+        })
+        .await;
+}
+
+/// A stop while the thread waits for an async tool result settles the call
+/// as interrupted (durably, before the driver exits) and idles the thread.
+/// The late result is then stale and wakes nothing worth a model round.
+#[tokio::test(flavor = "current_thread")]
+async fn stop_while_waiting_for_tool_result_settles_call_and_idles() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (mut running, mut rx, mut ctrl, conv) =
+                start_system(vec![Box::new(AsyncTool)], None);
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "use tool")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_tool_call("tc-1", "async_tool", serde_json::json!({}));
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+            assert!(!running.is_idle(), "waiting for the tool result");
+
+            running
+                .interrupt_recursively(ThreadId::from_ref("t1"))
+                .await;
+            wait_idle(&mut running).await;
+            let stored = conv
+                .thread_messages(ThreadId::from_ref("t1"))
+                .unwrap_or_default();
+            assert!(
+                matches!(
+                    &stored[stored.len() - 2..],
+                    [
+                        (crate::message::InfinityMessage::ToolCall { .. }, _),
+                        (crate::message::InfinityMessage::Interrupt, _)
+                    ]
+                ),
+                "the pending call must be settled by a persisted interrupt: {stored:?}"
+            );
+
+            // The tool's late result is stale: no round runs for it.
+            running
+                .send(tool_result_input("t1", "tc-1", "late").0, "res-late")
+                .await;
+            wait_idle(&mut running).await;
+            assert!(ctrl.try_next_request().is_none());
+
+            // Resuming renders the call as interrupted by the user.
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "resume")
+                .await;
+            let req2 = ctrl.next_request().await;
+            assert!(
+                tool_result_texts(&req2)
+                    .iter()
+                    .any(|t| t == crate::message::TOOL_CALL_INTERRUPTED_TEXT),
+                "{:?}",
+                req2.chat_history
+            );
+            ctrl.send_text("back");
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+        })
+        .await;
+}
+
+/// User text queued right behind a stop is the user resuming the thread: it
+/// is processed in the same round, with the interruption recorded ahead of
+/// it, while anything queued before the stop is dropped.
+#[tokio::test(flavor = "current_thread")]
+async fn user_text_after_stop_resumes_in_same_round() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (running, mut rx, mut ctrl, _conv) = start_system(vec![], None);
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "first")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_text("partial...");
+            loop {
+                if let Evt::E(AgentEvent::TextChunk { .. }) = next_evt(&mut rx).await {
+                    break;
+                }
+            }
+
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "dropped")
+                .await;
+            running
+                .interrupt_recursively(ThreadId::from_ref("t1"))
+                .await;
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "resume")
+                .await;
+
+            let req2 = ctrl.next_request().await;
+            assert_eq!(
+                req2.chat_history.last(),
+                Some(&infinity_provider_protocol::message::Message::User {
+                    content: vec![UserContent::text("<interrupt>resume")]
+                })
+            );
+            assert!(
+                !req2
+                    .chat_history
+                    .iter()
+                    .any(|m| format!("{m:?}").contains("dropped")),
+                "text queued before the stop must be dropped: {:?}",
+                req2.chat_history
+            );
+            ctrl.send_text("back");
+            ctrl.finish();
+            collect_until_finished(&mut rx).await; // cancelled round
+            collect_until_finished(&mut rx).await;
+        })
+        .await;
+}
+
+/// A stop addressed to an idle parent is relayed to its live child without
+/// waking the parent: the child's completion is cancelled and the whole tree
+/// idles out.
+#[tokio::test(flavor = "current_thread")]
+async fn stop_relays_through_idle_parent_to_live_child() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (mut running, mut rx, mut ctrl, conv) = start_system(vec![], None);
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "spawn")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_tool_call(
+                "tc-spawn",
+                "spawn_thread",
+                serde_json::json!({"instructions": "work", "child_of": ["t1"]}),
+            );
+            ctrl.finish();
+            // The parent loops back after the synchronous spawn, then idles.
+            let followup = ctrl.next_request().await;
+            assert!(
+                tool_result_texts(&followup)
+                    .iter()
+                    .any(|t| t.contains("successfully spawned"))
+            );
+            ctrl.send_text("waiting");
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+
+            // The child starts working and is left mid-stream.
+            let child_req = ctrl.next_request().await;
+            assert!(
+                tool_result_texts(&child_req)
+                    .iter()
+                    .any(|t| t.contains("You are now INSIDE"))
+            );
+            ctrl.send_text("child partial...");
+            loop {
+                if let Evt::E(AgentEvent::TextChunk { .. }) = next_evt(&mut rx).await {
+                    break;
+                }
+            }
+            // Drain lifecycle events so far, so the assertion below only sees
+            // transitions caused by the stop.
+            while running.try_next_lifecycle_event().is_ok() {}
+
+            running
+                .interrupt_recursively(ThreadId::from_ref("t1"))
+                .await;
+            ctrl.send_tool_call(
+                "tc-grandchild",
+                "spawn_thread",
+                serde_json::json!({"instructions": "more", "child_of": ["t1", "?"]}),
+            );
+            ctrl.finish();
+            wait_idle(&mut running).await;
+            assert!(
+                ctrl.try_next_request().is_none(),
+                "no thread may start another round after the stop"
+            );
+
+            // Only the child's driver transitioned: the idle parent was not
+            // woken to relay the stop.
+            while let Ok(event) = running.try_next_lifecycle_event() {
+                assert_ne!(
+                    event.thread_id.as_str(),
+                    "t1",
+                    "the idle parent must not be woken by a stop"
+                );
+            }
+            let child_id = {
+                use crate::traits::ConversationStore;
+                conv.get_open_child_threads(ThreadId::from_ref("t1"))
+                    .await
+                    .expect("list children")
+                    .pop()
+                    .expect("one open child")
+            };
+            let child_history = conv.thread_messages(&child_id).unwrap_or_default();
+            assert!(
+                child_history.iter().any(|(m, _)| matches!(
+                    m,
+                    crate::message::InfinityMessage::Assistant { content, .. }
+                        if format!("{content:?}").contains("child partial...")
+                )),
+                "the child's partial turn must be persisted: {child_history:?}"
+            );
+        })
+        .await;
+}
+
+/// Inputs the driver holds are journaled as pending when received; a stop
+/// discards what it drops from the journal too, so a recovery never replays
+/// what the user stopped, while an input the stop keeps (the pending call's
+/// own result) stays pending until it is committed.
+#[tokio::test(flavor = "current_thread")]
+async fn stop_discards_dropped_inputs_from_the_journal() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            use crate::traits::ConversationStore;
+
+            let (mut running, mut rx, mut ctrl, conv) =
+                start_system(vec![Box::new(AsyncTool)], None);
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "use tool")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_tool_call("tc-1", "async_tool", serde_json::json!({}));
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+            // The text that started the round was validated and committed.
+            assert!(
+                conv.pending_inputs(ThreadId::from_ref("t1"))
+                    .await
+                    .expect("pending")
+                    .is_empty()
+            );
+
+            // A stale event queued while the call is pending is journaled.
+            running
+                .send(tool_result_input("t1", "tc-other", "stale").0, "res-stale")
+                .await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+
+            running
+                .interrupt_recursively(ThreadId::from_ref("t1"))
+                .await;
+            wait_idle(&mut running).await;
+            let pending = conv
+                .pending_inputs(ThreadId::from_ref("t1"))
+                .await
+                .expect("pending");
+            assert!(
+                pending.is_empty(),
+                "the stop must discard what it drops (and its own entry): {pending:?}"
+            );
+        })
+        .await;
+}
+
 /// An input a thread holds queued (here: an event deferred behind an active
 /// tool call) survives the process: a system restarted on the same store
 /// restores it from the journal, and the next input — the call's result —
@@ -675,6 +1015,87 @@ async fn folded_input_left_by_a_failed_completion_is_restored_on_the_next_load()
                     .expect("pending")
                     .is_empty()
             );
+        })
+        .await;
+}
+
+/// A stop arriving while an uninterruptible call is pending waits for the
+/// call's result instead of settling the call as interrupted; once the
+/// result lands the thread stops without running another round. Anything
+/// else that arrives in the meantime is dropped, except user text, which
+/// resumes the thread after the stop.
+#[tokio::test(flavor = "current_thread")]
+async fn stop_waits_for_uninterruptible_call_result_then_stops() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (mut running, mut rx, mut ctrl, conv) =
+                start_system(vec![Box::new(UninterruptibleTool)], None);
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "use the tool")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_tool_call("tc-u", "uninterruptible_tool", serde_json::json!({}));
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+
+            // The stop (and a stale event behind it) arrive while the call
+            // is pending: both wait, nothing is settled, the driver stays.
+            running
+                .interrupt_recursively(ThreadId::from_ref("t1"))
+                .await;
+            running
+                .send(tool_result_input("t1", "tc-other", "stale").0, "res-other")
+                .await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!running.is_idle(), "the stop must wait for the result");
+            assert!(
+                !conv
+                    .thread_messages(ThreadId::from_ref("t1"))
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|(m, _)| matches!(m, crate::message::InfinityMessage::Interrupt)),
+                "an uninterruptible call must not be settled as interrupted"
+            );
+
+            // The result lands: the call is answered, then the thread stops
+            // without another round.
+            running
+                .send(tool_result_input("t1", "tc-u", "done").0, "res-u")
+                .await;
+            wait_idle(&mut running).await;
+            assert!(
+                ctrl.try_next_request().is_none(),
+                "no round may run after the stop"
+            );
+
+            // Resuming: the stale event dropped by the stop is nowhere to be
+            // seen. (The call's result, folded but never validated by a
+            // completion, was lost with the driver, so the resumed thread
+            // renders the call as interrupted; a durable input journal will
+            // let a resume replay it instead.)
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "resume")
+                .await;
+            let req2 = ctrl.next_request().await;
+            assert!(
+                !format!("{:?}", req2.chat_history).contains("stale"),
+                "events queued behind a stop must be dropped"
+            );
+            assert!(
+                matches!(
+                    req2.chat_history.last(),
+                    Some(infinity_provider_protocol::message::Message::User { content })
+                        if format!("{content:?}").contains("resume")
+                ),
+                "{:?}",
+                req2.chat_history.last()
+            );
+            ctrl.send_text("back");
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
         })
         .await;
 }
@@ -1632,7 +2053,7 @@ async fn second_compaction_during_tool_call_after_prior_compaction() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let (running, mut _rx, mut ctrl, _conv) =
+            let (running, mut rx, mut ctrl, _conv) =
                 start_system(vec![Box::new(AsyncTool)], Some(small_context_entry()));
 
             // ── FIRST ROUND: text response + compaction (no tool call) ──
@@ -1654,6 +2075,7 @@ async fn second_compaction_during_tool_call_after_prior_compaction() {
             let _req2 = ctrl.next_request().await;
             ctrl.send_text("second response");
             ctrl.finish();
+            wait_for_round_containing(&mut rx, "second response").await;
 
             running
                 .send_user_text(ThreadId::from_ref("t1"), "third message")
@@ -1661,6 +2083,7 @@ async fn second_compaction_during_tool_call_after_prior_compaction() {
             let _req3 = ctrl.next_request().await;
             ctrl.send_text("third response");
             ctrl.finish();
+            wait_for_round_containing(&mut rx, "third response").await;
 
             // ── SECOND ROUND: tool call + compaction after prior compaction ──
             running
@@ -1669,6 +2092,9 @@ async fn second_compaction_during_tool_call_after_prior_compaction() {
             let _req4 = ctrl.next_request().await;
             ctrl.send_tool_call("tc-2", "async_tool", serde_json::json!({}));
             ctrl.finish_with_usage(high_usage());
+            // Let the round complete (and queue the compaction trigger) so the
+            // tool result below arrives while the call is still pending.
+            collect_until_finished(&mut rx).await;
 
             // Send tool result before the compaction child finishes.
             running
@@ -1723,7 +2149,7 @@ async fn compaction_inside_child_thread_does_not_panic() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let (running, mut _rx, mut ctrl, _conv) =
+            let (running, mut rx, mut ctrl, _conv) =
                 start_system(vec![Box::new(AsyncTool)], Some(small_context_entry()));
 
             // ── Build root history ──
@@ -1733,6 +2159,7 @@ async fn compaction_inside_child_thread_does_not_panic() {
             let _req = ctrl.next_request().await;
             ctrl.send_text("root response one");
             ctrl.finish();
+            wait_for_round_containing(&mut rx, "root response one").await;
 
             running
                 .send_user_text(ThreadId::from_ref("root"), "root message two")
@@ -1740,6 +2167,7 @@ async fn compaction_inside_child_thread_does_not_panic() {
             let _req = ctrl.next_request().await;
             ctrl.send_text("root response two");
             ctrl.finish();
+            wait_for_round_containing(&mut rx, "root response two").await;
 
             // ── Spawn a child thread from root ──
             running
@@ -1773,6 +2201,7 @@ async fn compaction_inside_child_thread_does_not_panic() {
             let _child_req = ctrl.next_request().await;
             ctrl.send_text("child first response");
             ctrl.finish();
+            wait_for_round_containing(&mut rx, "child first response").await;
 
             // ── Another round in the child: tool call + high usage triggers
             //    compaction inside the child thread. ──
@@ -1782,6 +2211,9 @@ async fn compaction_inside_child_thread_does_not_panic() {
             let _req = ctrl.next_request().await;
             ctrl.send_tool_call("tc-child", "async_tool", serde_json::json!({}));
             ctrl.finish_with_usage(high_usage());
+            // Let the round complete (and queue the compaction trigger) so the
+            // tool result below arrives while the call is still pending.
+            collect_until_finished(&mut rx).await;
 
             // Send tool result before compaction completes.
             running
@@ -1828,10 +2260,18 @@ async fn compaction_inside_child_thread_does_not_panic() {
 
             // ── After compaction applies, inspect the child's history ──
             // The compaction thread's close report reaches the child
-            // asynchronously; wait until the child has applied it.
-            loop {
-                if let Evt::E(AgentEvent::CompactionApplied) = next_evt(&mut _rx).await {
-                    break;
+            // asynchronously; wait until the child has applied it, and until
+            // its "processed tool result" round is consumed (sending more
+            // text earlier would interrupt that round).
+            let (mut applied, mut saw_text, mut processed) = (false, false, false);
+            while !(applied && processed) {
+                match next_evt(&mut rx).await {
+                    Evt::E(AgentEvent::CompactionApplied) => applied = true,
+                    Evt::E(AgentEvent::TextChunk { text }) if text == "processed tool result" => {
+                        saw_text = true;
+                    }
+                    Evt::E(AgentEvent::CompletionFinished { .. }) if saw_text => processed = true,
+                    _ => {}
                 }
             }
 
