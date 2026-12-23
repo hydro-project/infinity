@@ -11,9 +11,11 @@ license = "Apache-2.0"
 [dependencies]
 infinity-provider-protocol = { path = "../infinity-provider-protocol", version = "^0.2.0", features = ["remote"] }
 aws-config = { workspace = true }
+aws-sdk-bedrock = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
 aws-sdk-bedrockruntime = { version = "1", default-features = false, features = ["rt-tokio", "default-https-client"] }
 aws-smithy-types = "1"
 base64 = "0.22"
+serde = { workspace = true }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
 async-stream = "0.3"

@@ -1,14 +1,25 @@
-//! AWS Bedrock implementation of the [`ModelProvider`] trait, built directly
+//! AWS Bedrock implementations of the [`ModelProvider`] trait, built directly
 //! on the official `aws-sdk-bedrockruntime` Converse API.
 //!
-//! The provider handles all Bedrock-specific request parameters internally:
+//! * [`BedrockProvider`] discovers its models from the Bedrock API (global
+//!   cross-region inference profiles).
+//! * [`BedrockModelProvider`] serves one explicitly chosen model without
+//!   calling the Bedrock control plane.
+//!
+//! Both share the same invocation path. Since Bedrock does not report token
+//! limits, context windows and output limits come from the bundled
+//! `model-info.json` (shared with the Strands Agents SDKs).
+//!
+//! The providers handle all Bedrock-specific request parameters internally:
 //! per-model `additional_model_request_fields` (e.g. anthropic thinking
 //! configuration and beta flags), per-model max output token limits, and
 //! prompt caching (a cache point is appended to the last message of every
 //! request). Callers only deal in plain
 //! [`CompletionRequest`]s.
 
+mod catalog;
 mod convert;
+mod model_info;
 mod stream;
 
 use async_trait::async_trait;
@@ -140,27 +151,107 @@ where
     CompletionError::provider(classify_sdk_error(err), sdk_error_message(err))
 }
 
-/// A model offered by the Bedrock provider, along with the Bedrock-specific
-/// invocation configuration that stays internal to this crate.
-struct BedrockModel {
-    entry: ModelEntry,
-    /// The actual Bedrock model id to invoke. `entry.model_id` is the
-    /// provider-scoped id shown in pickers and must be unique, but two
-    /// catalog entries may expose the *same* Bedrock model with different
-    /// request parameters (e.g. `claude-opus-4-6-v1` vs the
-    /// `claude-opus-4-6-v1:1m` entry, which only adds the 1M-context beta
-    /// flag) — this field maps such entries back to the real model id.
-    bedrock_model_id: String,
+/// Anthropic models with a context window above this need the
+/// [`CONTEXT_1M_BETA`] flag to use it.
+const STANDARD_ANTHROPIC_CONTEXT_WINDOW: u64 = 200_000;
+
+/// Per-model invocation parameters that stay internal to this crate.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ModelParams {
+    /// Default `max_tokens` when the request does not set one.
+    max_output_tokens: Option<u64>,
     /// Extra `additional_model_request_fields` merged into every request.
     additional_request_params: Option<serde_json::Value>,
 }
 
-/// [`ModelProvider`] backed by AWS Bedrock.
+/// Derive a model's invocation parameters from its model info. Only
+/// anthropic models get extra request fields:
+///
+/// * fine-grained tool streaming, always (see
+///   [`FINE_GRAINED_TOOL_STREAMING_BETA`]);
+/// * the 1M-context beta when the model's context window (including the
+///   1M default for models the data does not list) exceeds 200k, so the
+///   advertised window is actually usable;
+/// * adaptive thinking with summarized display when the model takes an
+///   effort setting (`capabilities.defaultEffort`), which is exactly the
+///   models that support adaptive thinking — or when the data does not
+///   list the model at all, since unlisted models are new ones (like the
+///   1M context and 128k output defaults).
+fn model_params(model_id: &str) -> ModelParams {
+    let info = model_info::lookup(model_id);
+    let max_output_tokens = model_info::max_output_tokens(model_id);
+    if !model_id.contains("anthropic.") {
+        return ModelParams {
+            max_output_tokens,
+            additional_request_params: None,
+        };
+    }
+
+    let mut betas = Vec::new();
+    if model_info::context_window(model_id) > STANDARD_ANTHROPIC_CONTEXT_WINDOW {
+        betas.push(CONTEXT_1M_BETA);
+    }
+    betas.push(FINE_GRAINED_TOOL_STREAMING_BETA);
+    let mut params = serde_json::json!({ "anthropic_beta": betas });
+    if info.is_none_or(|i| i.capabilities.default_effort.is_some()) {
+        params["thinking"] = serde_json::json!({
+            "type": "adaptive",
+            "display": "summarized"
+        });
+    }
+    ModelParams {
+        max_output_tokens,
+        additional_request_params: Some(params),
+    }
+}
+
+/// Build a [`ModelEntry`] for a model id from the model info alone (no
+/// Bedrock API call).
+fn entry_from_model_info(model_id: &str) -> ModelEntry {
+    let info = model_info::lookup(model_id);
+    ModelEntry {
+        model_id: model_id.to_owned(),
+        display_name: model_id.to_owned(),
+        context_window: model_info::context_window(model_id) as usize,
+        max_output_tokens: model_info::max_output_tokens(model_id),
+        supports_image_input: info.is_some_and(|i| i.accepts_images()),
+    }
+}
+
+async fn load_aws_config() -> aws_config::SdkConfig {
+    aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .load()
+        .await
+}
+
+/// A lazily-created Bedrock runtime client, so constructors stay
+/// synchronous (AWS config loading is async).
+struct RuntimeClient(OnceCell<aws_sdk_bedrockruntime::Client>);
+
+impl RuntimeClient {
+    async fn get(&self) -> &aws_sdk_bedrockruntime::Client {
+        self.0
+            .get_or_init(|| async { aws_sdk_bedrockruntime::Client::new(&load_aws_config().await) })
+            .await
+    }
+}
+
+/// [`ModelProvider`] that discovers its models from Bedrock: every active
+/// global cross-region inference profile (`global.*`) whose model takes
+/// text and streams text, e.g. Claude, GPT and Nova models.
+///
+/// Bedrock does not report token limits, so context windows and output
+/// limits come from the bundled model info (`model-info.json`, shared with
+/// the Strands Agents SDKs); models it does not list get a default context
+/// window and no output limit.
+///
+/// Listing calls `bedrock:ListInferenceProfiles` and
+/// `bedrock:ListFoundationModels` once; the result is cached. To use a
+/// single, known model without any listing, see [`BedrockModelProvider`].
 pub struct BedrockProvider {
-    /// Lazily initialized so [`BedrockProvider::from_env`] stays synchronous
-    /// (AWS config loading is async).
-    client: OnceCell<aws_sdk_bedrockruntime::Client>,
-    models: Vec<BedrockModel>,
+    runtime: RuntimeClient,
+    control: OnceCell<aws_sdk_bedrock::Client>,
+    catalog: OnceCell<Vec<ModelEntry>>,
 }
 
 impl BedrockProvider {
@@ -168,132 +259,132 @@ impl BedrockProvider {
     /// (region, credentials, profiles — the standard AWS lookup chain).
     pub fn from_env() -> Self {
         Self {
-            client: OnceCell::new(),
-            models: default_models(),
+            runtime: RuntimeClient(OnceCell::new()),
+            control: OnceCell::new(),
+            catalog: OnceCell::new(),
         }
     }
 
-    /// Create a provider from an existing Bedrock runtime client.
-    pub fn new(client: aws_sdk_bedrockruntime::Client) -> Self {
+    /// Create a provider from existing Bedrock runtime (invocation) and
+    /// control-plane (model listing) clients.
+    pub fn new(runtime: aws_sdk_bedrockruntime::Client, control: aws_sdk_bedrock::Client) -> Self {
         Self {
-            client: OnceCell::from(client),
-            models: default_models(),
+            runtime: RuntimeClient(OnceCell::from(runtime)),
+            control: OnceCell::from(control),
+            catalog: OnceCell::new(),
         }
     }
 
-    async fn client(&self) -> &aws_sdk_bedrockruntime::Client {
-        self.client
-            .get_or_init(|| async {
-                let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                    .load()
-                    .await;
-                aws_sdk_bedrockruntime::Client::new(&config)
-            })
+    async fn control(&self) -> &aws_sdk_bedrock::Client {
+        self.control
+            .get_or_init(|| async { aws_sdk_bedrock::Client::new(&load_aws_config().await) })
             .await
     }
 }
 
-fn default_models() -> Vec<BedrockModel> {
-    let summarized_adaptive_thinking = serde_json::json!({
-        "thinking": {
-            "type": "adaptive",
-            "display": "summarized"
-        },
-        "anthropic_beta": [FINE_GRAINED_TOOL_STREAMING_BETA]
-    });
-    let adaptive_thinking = serde_json::json!({
-        "thinking": {
-            "type": "adaptive"
-        },
-        "anthropic_beta": [FINE_GRAINED_TOOL_STREAMING_BETA]
-    });
-    vec![
-        BedrockModel {
-            entry: ModelEntry {
-                model_id: "global.anthropic.claude-fable-5-1".to_owned(),
-                display_name: "claude-fable-5.1".to_owned(),
-                context_window: 1_000_000,
-                max_output_tokens: Some(128_000),
-                supports_image_input: true,
-            },
-            bedrock_model_id: "global.anthropic.claude-fable-5-1".to_owned(),
-            additional_request_params: Some(summarized_adaptive_thinking.clone()),
-        },
-        BedrockModel {
-            entry: ModelEntry {
-                model_id: "global.anthropic.claude-opus-5-5".to_owned(),
-                display_name: "claude-opus-5.5".to_owned(),
-                context_window: 1_000_000,
-                max_output_tokens: Some(128_000),
-                supports_image_input: true,
-            },
-            bedrock_model_id: "global.anthropic.claude-opus-5-5".to_owned(),
-            additional_request_params: Some(summarized_adaptive_thinking.clone()),
-        },
-        BedrockModel {
-            entry: ModelEntry {
-                model_id: "global.anthropic.claude-fable-5".to_owned(),
-                display_name: "claude-fable-5".to_owned(),
-                context_window: 1_000_000,
-                max_output_tokens: Some(128_000),
-                supports_image_input: true,
-            },
-            bedrock_model_id: "global.anthropic.claude-fable-5".to_owned(),
-            additional_request_params: Some(summarized_adaptive_thinking.clone()),
-        },
-        BedrockModel {
-            entry: ModelEntry {
-                model_id: "global.anthropic.claude-opus-4-8".to_owned(),
-                display_name: "claude-opus-4.8".to_owned(),
-                context_window: 1_000_000,
-                max_output_tokens: Some(128_000),
-                supports_image_input: true,
-            },
-            bedrock_model_id: "global.anthropic.claude-opus-4-8".to_owned(),
-            additional_request_params: Some(summarized_adaptive_thinking),
-        },
-        BedrockModel {
-            entry: ModelEntry {
-                // Same Bedrock model as the entry below — this picker entry
-                // just enables the 1M-context beta. `bedrock_model_id` maps
-                // the synthetic `:1m` id back to the real model id.
-                model_id: "global.anthropic.claude-opus-4-6-v1:1m".to_owned(),
-                display_name: "claude-opus-4-6 1m".to_owned(),
-                context_window: 1_000_000,
-                max_output_tokens: Some(128_000),
-                supports_image_input: true,
-            },
-            bedrock_model_id: "global.anthropic.claude-opus-4-6-v1".to_owned(),
-            additional_request_params: Some(serde_json::json!({
-                "thinking": {
-                    "type": "adaptive"
-                },
-                "anthropic_beta": [CONTEXT_1M_BETA, FINE_GRAINED_TOOL_STREAMING_BETA]
-            })),
-        },
-        BedrockModel {
-            entry: ModelEntry {
-                model_id: "global.anthropic.claude-opus-4-6-v1".to_owned(),
-                display_name: "claude-opus-4-6".to_owned(),
-                context_window: 200_000,
-                max_output_tokens: Some(128_000),
-                supports_image_input: true,
-            },
-            bedrock_model_id: "global.anthropic.claude-opus-4-6-v1".to_owned(),
-            additional_request_params: Some(adaptive_thinking.clone()),
-        },
-        BedrockModel {
-            entry: ModelEntry {
-                model_id: "global.anthropic.claude-sonnet-4-6".to_owned(),
-                display_name: "claude-sonnet-4-6".to_owned(),
-                context_window: 200_000,
-                max_output_tokens: Some(64_000),
-                supports_image_input: true,
-            },
-            bedrock_model_id: "global.anthropic.claude-sonnet-4-6".to_owned(),
-            additional_request_params: Some(adaptive_thinking),
-        },
-    ]
+#[async_trait]
+impl ModelProvider for BedrockProvider {
+    async fn list_models(&self) -> Result<Vec<ModelEntry>, BoxError> {
+        let catalog = self
+            .catalog
+            .get_or_try_init(|| async { catalog::discover(self.control().await).await })
+            .await?;
+        Ok(catalog.clone())
+    }
+
+    /// Invoke any Bedrock model id or inference profile, listed or not.
+    async fn invoke_model(
+        &self,
+        model_id: &str,
+        request: CompletionRequest,
+    ) -> Result<ModelStream, CompletionError> {
+        let prepared = prepare_request(model_id, &model_params(model_id), request)?;
+        converse_stream(self.runtime.get().await, prepared).await
+    }
+}
+
+/// [`ModelProvider`] for one explicitly chosen Bedrock model. It never calls
+/// the Bedrock control plane, so it needs only invocation permissions —
+/// useful when the model is fixed (e.g. in a Lambda).
+///
+/// [`list_models`](ModelProvider::list_models) returns the single
+/// configured entry; [`invoke_model`](ModelProvider::invoke_model) rejects
+/// any other model id.
+pub struct BedrockModelProvider {
+    runtime: RuntimeClient,
+    entry: ModelEntry,
+    params: ModelParams,
+}
+
+impl BedrockModelProvider {
+    /// Create a provider for `model_id` (a model id or inference profile
+    /// id, e.g. `global.anthropic.claude-sonnet-4-6`) using AWS
+    /// configuration from the environment. The entry and request parameters
+    /// are derived from the bundled model info, as [`BedrockProvider`] does;
+    /// override them with [`with_entry`](Self::with_entry) and
+    /// [`with_additional_request_params`](Self::with_additional_request_params).
+    pub fn from_env(model_id: impl Into<String>) -> Self {
+        Self::with_client(RuntimeClient(OnceCell::new()), model_id.into())
+    }
+
+    /// Like [`from_env`](Self::from_env), with an existing runtime client.
+    pub fn new(client: aws_sdk_bedrockruntime::Client, model_id: impl Into<String>) -> Self {
+        Self::with_client(RuntimeClient(OnceCell::from(client)), model_id.into())
+    }
+
+    fn with_client(runtime: RuntimeClient, model_id: String) -> Self {
+        Self {
+            runtime,
+            params: model_params(&model_id),
+            entry: entry_from_model_info(&model_id),
+        }
+    }
+
+    /// Replace the model's catalog entry (context window, output limit,
+    /// image support, display name). The entry's `model_id` is the Bedrock
+    /// model id that gets invoked.
+    pub fn with_entry(mut self, entry: ModelEntry) -> Self {
+        self.params.max_output_tokens = entry.max_output_tokens;
+        self.entry = entry;
+        self
+    }
+
+    /// Replace the `additional_model_request_fields` sent with every
+    /// request (e.g. anthropic thinking configuration and beta flags).
+    pub fn with_additional_request_params(mut self, params: Option<serde_json::Value>) -> Self {
+        self.params.additional_request_params = params;
+        self
+    }
+
+    /// The model's catalog entry.
+    pub fn entry(&self) -> &ModelEntry {
+        &self.entry
+    }
+}
+
+#[async_trait]
+impl ModelProvider for BedrockModelProvider {
+    async fn list_models(&self) -> Result<Vec<ModelEntry>, BoxError> {
+        Ok(vec![self.entry.clone()])
+    }
+
+    async fn invoke_model(
+        &self,
+        model_id: &str,
+        request: CompletionRequest,
+    ) -> Result<ModelStream, CompletionError> {
+        if model_id != self.entry.model_id {
+            return Err(CompletionError::provider(
+                ErrorClass::Fatal,
+                format!(
+                    "this provider only serves model '{}', not '{model_id}'",
+                    self.entry.model_id
+                ),
+            ));
+        }
+        let prepared = prepare_request(model_id, &self.params, request)?;
+        converse_stream(self.runtime.get().await, prepared).await
+    }
 }
 
 /// The fully resolved parameters for one Bedrock invocation, separated from
@@ -308,25 +399,14 @@ struct PreparedRequest {
 }
 
 fn prepare_request(
-    models: &[BedrockModel],
     model_id: &str,
+    model: &ModelParams,
     mut request: CompletionRequest,
 ) -> Result<PreparedRequest, CompletionError> {
-    let known = models.iter().find(|m| m.entry.model_id == model_id);
-
-    // Resolve the actual Bedrock model id (provider-scoped ids may alias
-    // the same Bedrock model with different parameters). Unknown ids are
-    // passed through unchanged so callers can invoke arbitrary models.
-    let bedrock_model_id = known
-        .map(|m| m.bedrock_model_id.clone())
-        .unwrap_or_else(|| model_id.to_owned());
-
     // Merge the per-model request parameters (e.g. anthropic thinking
     // config) with any caller-supplied additional params (caller wins).
-    // Unknown models get only what the caller provided, so non-anthropic
-    // models are not sent anthropic-specific parameters.
     let params = match (
-        known.and_then(|m| m.additional_request_params.clone()),
+        model.additional_request_params.clone(),
         request.additional_params.take(),
     ) {
         (Some(mut base), Some(caller)) => {
@@ -336,9 +416,7 @@ fn prepare_request(
         (base, caller) => base.or(caller),
     };
 
-    let max_tokens = request
-        .max_tokens
-        .or_else(|| known.and_then(|m| m.entry.max_output_tokens));
+    let max_tokens = request.max_tokens.or(model.max_output_tokens);
 
     let mut messages = convert::messages(request.chat_history)?;
     // Prompt caching: cache everything up to (and including) the last
@@ -346,7 +424,7 @@ fn prepare_request(
     convert::append_cache_point(&mut messages);
 
     Ok(PreparedRequest {
-        bedrock_model_id,
+        bedrock_model_id: model_id.to_owned(),
         system: request.preamble.map(|preamble| {
             vec![aws_sdk_bedrockruntime::types::SystemContentBlock::Text(
                 preamble,
@@ -361,55 +439,44 @@ fn prepare_request(
     })
 }
 
-#[async_trait]
-impl ModelProvider for BedrockProvider {
-    async fn list_models(&self) -> Result<Vec<ModelEntry>, BoxError> {
-        Ok(self.models.iter().map(|m| m.entry.clone()).collect())
-    }
+/// Send a prepared `ConverseStream` request and convert the response stream.
+async fn converse_stream(
+    client: &aws_sdk_bedrockruntime::Client,
+    prepared: PreparedRequest,
+) -> Result<ModelStream, CompletionError> {
+    let send = client
+        .converse_stream()
+        .model_id(prepared.bedrock_model_id)
+        .set_system(prepared.system)
+        .set_messages(Some(prepared.messages))
+        .set_tool_config(prepared.tool_config)
+        .set_inference_config(Some(prepared.inference_config))
+        .set_additional_model_request_fields(prepared.additional_params)
+        .send();
 
-    async fn invoke_model(
-        &self,
-        model_id: &str,
-        request: CompletionRequest,
-    ) -> Result<ModelStream, CompletionError> {
-        let prepared = prepare_request(&self.models, model_id, request)?;
+    // Guard request *initiation* only (see REQUEST_INITIATION_TIMEOUT);
+    // the returned stream itself is never timed out.
+    let response = tokio::time::timeout(REQUEST_INITIATION_TIMEOUT, send)
+        .await
+        .map_err(|_| {
+            tracing::error!(
+                "Bedrock ConverseStream request initiation timed out after {:?}",
+                REQUEST_INITIATION_TIMEOUT
+            );
+            CompletionError::provider(
+                ErrorClass::Transient,
+                format!(
+                    "timed out waiting {}s for Bedrock to accept the request",
+                    REQUEST_INITIATION_TIMEOUT.as_secs()
+                ),
+            )
+        })?
+        .map_err(|e| {
+            tracing::error!(error = %DisplayErrorContext(&e), "Bedrock ConverseStream SDK error");
+            completion_error(&e)
+        })?;
 
-        let send = self
-            .client()
-            .await
-            .converse_stream()
-            .model_id(prepared.bedrock_model_id)
-            .set_system(prepared.system)
-            .set_messages(Some(prepared.messages))
-            .set_tool_config(prepared.tool_config)
-            .set_inference_config(Some(prepared.inference_config))
-            .set_additional_model_request_fields(prepared.additional_params)
-            .send();
-
-        // Guard request *initiation* only (see REQUEST_INITIATION_TIMEOUT);
-        // the returned stream itself is never timed out.
-        let response = tokio::time::timeout(REQUEST_INITIATION_TIMEOUT, send)
-            .await
-            .map_err(|_| {
-                tracing::error!(
-                    "Bedrock ConverseStream request initiation timed out after {:?}",
-                    REQUEST_INITIATION_TIMEOUT
-                );
-                CompletionError::provider(
-                    ErrorClass::Transient,
-                    format!(
-                        "timed out waiting {}s for Bedrock to accept the request",
-                        REQUEST_INITIATION_TIMEOUT.as_secs()
-                    ),
-                )
-            })?
-            .map_err(|e| {
-                tracing::error!(error = %DisplayErrorContext(&e), "Bedrock ConverseStream SDK error");
-                completion_error(&e)
-            })?;
-
-        Ok(stream::convert_stream(response))
-    }
+    Ok(stream::convert_stream(response))
 }
 
 /// Shallow-merge `extra`'s top-level keys into `base` (extra wins).
@@ -437,52 +504,14 @@ mod tests {
     }
 
     #[test]
-    fn known_model_gets_defaults_and_thinking_params() {
-        let models = default_models();
-        let prepared =
-            prepare_request(&models, "global.anthropic.claude-sonnet-4-6", request("hi"))
-                .expect("prepare");
-        assert_eq!(
-            prepared.bedrock_model_id,
-            "global.anthropic.claude-sonnet-4-6"
-        );
-        // max_tokens defaults from the model entry.
-        assert_eq!(prepared.inference_config.max_tokens, Some(64_000));
-        // Adaptive thinking is applied.
-        let params = prepared.additional_params.expect("params set");
-        let aws_smithy_types::Document::Object(obj) = params else {
-            panic!("expected object params");
-        };
-        assert!(obj.contains_key("thinking"));
-        // Fine-grained tool streaming is enabled so large tool calls stream
-        // fragments continuously instead of buffering (which would stall the
-        // stream long enough for Bedrock to kill it).
-        assert_eq!(
-            obj.get("anthropic_beta"),
-            Some(&convert::json_to_document(serde_json::json!([
-                FINE_GRAINED_TOOL_STREAMING_BETA
-            ])))
-        );
-        // System prompt present.
-        assert!(prepared.system.is_some());
-        // Cache point on the last (only) message.
-        let last = prepared.messages.last().expect("one message");
-        assert!(matches!(
-            last.content.last(),
-            Some(aws_sdk_bedrockruntime::types::ContentBlock::CachePoint(_))
-        ));
-    }
-
-    #[test]
     fn caller_params_win_in_merge() {
-        let models = default_models();
+        let model = "global.anthropic.claude-sonnet-4-6";
         let mut req = request("hi");
         req.additional_params = Some(serde_json::json!({
             "thinking": { "type": "disabled" },
             "custom": 1,
         }));
-        let prepared =
-            prepare_request(&models, "global.anthropic.claude-sonnet-4-6", req).expect("prepare");
+        let prepared = prepare_request(model, &model_params(model), req).expect("prepare");
         let aws_smithy_types::Document::Object(obj) =
             prepared.additional_params.expect("params set")
         else {
@@ -499,73 +528,12 @@ mod tests {
     }
 
     #[test]
-    fn unknown_model_passes_through_without_params() {
-        let models = default_models();
-        let prepared =
-            prepare_request(&models, "amazon.nova-pro-v1:0", request("hi")).expect("prepare");
-        assert_eq!(prepared.bedrock_model_id, "amazon.nova-pro-v1:0");
-        assert!(prepared.additional_params.is_none());
-        assert_eq!(prepared.inference_config.max_tokens, None);
-    }
-
-    #[test]
     fn caller_max_tokens_wins_over_model_default() {
-        let models = default_models();
+        let model = "global.anthropic.claude-sonnet-4-6";
         let mut req = request("hi");
         req.max_tokens = Some(1000);
-        let prepared =
-            prepare_request(&models, "global.anthropic.claude-sonnet-4-6", req).expect("prepare");
+        let prepared = prepare_request(model, &model_params(model), req).expect("prepare");
         assert_eq!(prepared.inference_config.max_tokens, Some(1000));
-    }
-
-    #[test]
-    fn provider_scoped_alias_resolves_to_bedrock_model_id() {
-        let models = default_models();
-        let prepared = prepare_request(
-            &models,
-            "global.anthropic.claude-opus-4-6-v1:1m",
-            request("hi"),
-        )
-        .expect("prepare");
-        assert_eq!(
-            prepared.bedrock_model_id,
-            "global.anthropic.claude-opus-4-6-v1"
-        );
-        let aws_smithy_types::Document::Object(obj) =
-            prepared.additional_params.expect("params set")
-        else {
-            panic!("expected object params");
-        };
-        assert_eq!(
-            obj.get("anthropic_beta"),
-            Some(&convert::json_to_document(serde_json::json!([
-                CONTEXT_1M_BETA,
-                FINE_GRAINED_TOOL_STREAMING_BETA
-            ]))),
-            "the 1m alias must keep both beta flags"
-        );
-    }
-
-    /// Every default (anthropic) model must enable fine-grained tool
-    /// streaming: without it, Bedrock buffers large tool inputs server-side
-    /// and its stream watchdog kills the idle stream mid-tool-call.
-    #[test]
-    fn all_default_models_enable_fine_grained_tool_streaming() {
-        for model in default_models() {
-            let params = model
-                .additional_request_params
-                .as_ref()
-                .unwrap_or_else(|| panic!("{}: params missing", model.entry.model_id));
-            let betas = params
-                .get("anthropic_beta")
-                .and_then(|v| v.as_array())
-                .unwrap_or_else(|| panic!("{}: anthropic_beta missing", model.entry.model_id));
-            assert!(
-                betas.contains(&serde_json::json!(FINE_GRAINED_TOOL_STREAMING_BETA)),
-                "{}: fine-grained tool streaming flag missing",
-                model.entry.model_id
-            );
-        }
     }
 
     // ── Error classification ──
@@ -609,7 +577,10 @@ mod tests {
             .credentials_provider(aws_sdk_bedrockruntime::config::Credentials::for_tests())
             .http_client(NeverRespond)
             .build();
-        let provider = BedrockProvider::new(aws_sdk_bedrockruntime::Client::from_conf(config));
+        let provider = BedrockModelProvider::new(
+            aws_sdk_bedrockruntime::Client::from_conf(config),
+            "global.anthropic.claude-sonnet-4-6",
+        );
 
         let started = tokio::time::Instant::now();
         let Err(err) = provider

@@ -7,7 +7,7 @@ use aws_sdk_dsql::Client as DsqlClient;
 use aws_sdk_dynamodb::Client as DynamoDbClient;
 use aws_sdk_scheduler::Client as SchedulerClient;
 use aws_sdk_sqs::Client as SqsClient;
-use infinity_provider_bedrock::BedrockProvider;
+use infinity_provider_bedrock::BedrockModelProvider;
 use lambda_runtime::{Error, LambdaEvent, tracing};
 
 use infinity_agent_core::ThreadId;
@@ -21,7 +21,7 @@ use infinity_agent_core::tools::Tool;
 use infinity_agent_core::tools::config::ToolsConfig;
 use infinity_agent_core::tools::rap_tool::RapTool;
 use infinity_agent_core::traits::{ConversationStore, StateStore};
-use infinity_provider_protocol::{ModelEntry, ModelProvider};
+use infinity_provider_protocol::ModelProvider;
 use rap_client::toolset_loader::ToolsetLoader;
 
 use crate::conversation_history::DsqlConversationStore;
@@ -132,25 +132,12 @@ pub(crate) async fn function_handler(event: LambdaEvent<SqsEvent>) -> Result<(),
         return Ok(());
     }
 
-    // Resolve the model's capabilities (image input, context window) from its
-    // catalog entry; fall back to a minimal entry if listing fails.
-    let provider: Arc<dyn ModelProvider> = Arc::new(BedrockProvider::from_env());
-    let model = match StaticModel::new(provider.clone(), MODEL_ID).await {
-        Ok(m) => m,
-        Err(e) => {
-            tracing::warn!("Failed to resolve model entry for {MODEL_ID}: {e}");
-            StaticModel::from_entry(
-                provider,
-                &ModelEntry {
-                    model_id: MODEL_ID.to_owned(),
-                    display_name: MODEL_ID.to_owned(),
-                    context_window: 0,
-                    max_output_tokens: None,
-                    supports_image_input: false,
-                },
-            )
-        }
-    };
+    // The model is fixed, so its entry (context window, image input) comes
+    // from the provider's bundled model info: no model listing needed.
+    let bedrock = BedrockModelProvider::from_env(MODEL_ID);
+    let entry = bedrock.entry().clone();
+    let provider: Arc<dyn ModelProvider> = Arc::new(bedrock);
+    let model = StaticModel::from_entry(provider, &entry);
 
     let mut system = AgentSystemBuilder::new(
         conversation_store.clone(),

@@ -3632,6 +3632,7 @@ Used by:
 License: Apache License 2.0
 
 Used by:
+  aws-sdk-bedrock 1.141.0
   aws-sdk-bedrockruntime 1.130.0
   aws-sdk-dsql 1.55.0
   aws-sdk-dynamodb 1.111.0
