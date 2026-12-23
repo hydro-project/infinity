@@ -77,6 +77,18 @@ pub enum TaggedSyntheticKind {
     /// at the point the thread's in-flight work was interrupted.
     #[serde(rename = "interrupt")]
     Interrupt,
+    /// Stop the thread and its whole subtree: the user's "stop the agent".
+    ///
+    /// For the receiving thread it is an [`Interrupt`](Self::Interrupt)
+    /// that also discards everything the thread had queued — a streaming
+    /// completion is cancelled (its partial turn is kept), a pending tool
+    /// call is settled as interrupted, and pending or deferred events are
+    /// dropped — so the thread goes idle instead of starting another round.
+    /// The thread then forwards the same message to each of its open child
+    /// threads, which stop the same way. Only later user text resumes a
+    /// stopped thread.
+    #[serde(rename = "interrupt_recursively")]
+    InterruptRecursively,
 }
 
 impl SyntheticKind {
@@ -92,7 +104,9 @@ impl SyntheticKind {
                 tool_call_id
             }
             SyntheticKind::Tagged(TaggedSyntheticKind::Compaction) => ToolCallId::from_ref(""),
-            SyntheticKind::Tagged(TaggedSyntheticKind::Interrupt) => ToolCallId::from_ref(""),
+            SyntheticKind::Tagged(
+                TaggedSyntheticKind::Interrupt | TaggedSyntheticKind::InterruptRecursively,
+            ) => ToolCallId::from_ref(""),
             SyntheticKind::SubscriptionEvent(id) => id,
         }
     }
@@ -118,6 +132,15 @@ impl SyntheticKind {
     /// Whether this is an interrupt marker.
     pub fn is_interrupt(&self) -> bool {
         matches!(self, SyntheticKind::Tagged(TaggedSyntheticKind::Interrupt))
+    }
+
+    /// Whether this is a recursive interrupt (see
+    /// [`TaggedSyntheticKind::InterruptRecursively`]).
+    pub fn is_interrupt_recursively(&self) -> bool {
+        matches!(
+            self,
+            SyntheticKind::Tagged(TaggedSyntheticKind::InterruptRecursively)
+        )
     }
 
     /// Associative subscription events are injected inline into the subscribing
@@ -185,6 +208,29 @@ impl InputMessage {
             display_as: None,
             subscription: false,
         }
+    }
+
+    /// A recursive interrupt addressed to `thread_id` (see
+    /// [`TaggedSyntheticKind::InterruptRecursively`]); the content is unused.
+    pub fn interrupt_recursively(thread_id: impl Into<ThreadId>) -> Self {
+        Self {
+            content: InputMessageContent::User(UserContent::text(String::new())),
+            group_id: thread_id.into(),
+            metadata: None,
+            synthetic: Some(SyntheticKind::Tagged(
+                TaggedSyntheticKind::InterruptRecursively,
+            )),
+            display_as: None,
+            subscription: false,
+        }
+    }
+
+    /// Whether this is a recursive interrupt (see
+    /// [`TaggedSyntheticKind::InterruptRecursively`]).
+    pub fn is_interrupt_recursively(&self) -> bool {
+        self.synthetic
+            .as_ref()
+            .is_some_and(SyntheticKind::is_interrupt_recursively)
     }
 }
 

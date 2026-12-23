@@ -124,6 +124,38 @@ pub enum CompletionEvent {
 //     synthetics, subscription events, OAuth, dedup, closed threads.
 // ═══════════════════════════════════════════════════════════════════════
 
+/// Forward a recursive interrupt to every open child of `thread_id` (see
+/// [`TaggedSyntheticKind::InterruptRecursively`]). Each copy's dedup id is
+/// derived from `message_id` and the child's id, so re-forwarding the same
+/// interrupt (a redelivery, or the router and a driver both relaying it) is
+/// absorbed by the children's dedup rather than interrupting them twice.
+pub(crate) async fn interrupt_child_threads<C, M>(
+    thread_id: &ThreadId<str>,
+    message_id: &str,
+    conversation_store: &C,
+    message_sender: &M,
+) -> Result<(), BoxError>
+where
+    C: ConversationStore,
+    M: InputSender,
+{
+    let children = conversation_store
+        .get_open_child_threads(thread_id)
+        .await
+        .map_err(|e| Box::new(e) as BoxError)?;
+    for child in children {
+        tracing::info!(%thread_id, %child, "forwarding interrupt to child thread");
+        message_sender
+            .send_to_input_queue(
+                InputMessage::interrupt_recursively(child.clone()),
+                &format!("{message_id}:{child}"),
+            )
+            .await
+            .map_err(|e| Box::new(e) as BoxError)?;
+    }
+    Ok(())
+}
+
 pub async fn prepare_input<C, S, M>(
     mut input_msg: InputMessage,
     message_id: String,
@@ -342,6 +374,33 @@ where
         current_history
             .handle_input(InfinityMessage::Interrupt, message_id)
             .await?;
+        return Ok(PrepareResult::Handled);
+    }
+
+    // Recursive interrupt: the same marker for this thread (settling a
+    // trailing tool call, which the step then reports as cancelled), then
+    // the same instruction for every open child so the whole subtree stops.
+    // Discarding this thread's queued work is the driver's job — it owns the
+    // queues. A redelivered copy folds nothing and forwards nothing: the
+    // first delivery already did both.
+    if input_msg
+        .synthetic
+        .as_ref()
+        .is_some_and(SyntheticKind::is_interrupt_recursively)
+    {
+        if !current_history
+            .handle_input(InfinityMessage::Interrupt, message_id.clone())
+            .await?
+        {
+            return Ok(PrepareResult::Handled);
+        }
+        interrupt_child_threads(
+            &input_msg.group_id,
+            &message_id,
+            conversation_store,
+            message_sender,
+        )
+        .await?;
         return Ok(PrepareResult::Handled);
     }
 
@@ -826,7 +885,7 @@ where
             // `ErrorClass::Transient` error). Only cancellation ends the
             // wait.
             let stream_result = tokio::select! {
-                r = stream_result => r,
+                biased;
                 _ = &mut cancel_rx => {
                     tracing::info!("Completion cancelled during request initiation");
                     // The model never accepted this request, so this
@@ -834,6 +893,7 @@ where
                     // memory for the next round but are not persisted.
                     return;
                 }
+                r = stream_result => r,
             };
 
             let mut llm_stream = match stream_result {
@@ -902,15 +962,20 @@ where
             loop {
                 // Race between LLM output and cancellation signal.
                 // We avoid `yield` inside `select!` (async_stream limitation)
-                // by capturing the result into locals first.
+                // by capturing the result into locals first. Cancellation
+                // wins when both are ready: once the user has interrupted,
+                // no further output may be consumed — in particular a tool
+                // call the stream carries next (such as spawning a child
+                // thread) is never dispatched.
                 //
                 // Deliberately no inactivity timer here: once a stream is
                 // live it is never artificially cut off by us. Stall
                 // handling, if any, belongs to the provider.
                 let cancelled;
                 let llm_next = tokio::select! {
-                    res = llm_stream.next() => { cancelled = false; res },
+                    biased;
                     _ = &mut cancel_rx => { cancelled = true; None },
+                    res = llm_stream.next() => { cancelled = false; res },
                 };
 
                 if cancelled {

@@ -691,6 +691,231 @@ async fn child_pending_choice_updates_root_session_status() {
         .await;
 }
 
+/// Build a [`SessionManager`] over a single mock provider (`provider1` /
+/// `model1`), with a fresh session created in a temp cwd and a client
+/// attached to its root thread. Returns the manager, the session id, the
+/// client's message receiver, and the mock model's controller.
+async fn manager_with_attached_session() -> (
+    SessionManager,
+    ThreadId,
+    mpsc::UnboundedReceiver<DaemonMessage>,
+    infinity_provider_protocol::mock::MockModelController,
+    (tempfile::TempDir, tempfile::TempDir),
+) {
+    let (model, ctrl) = mock_model();
+    let entry = ModelEntry {
+        model_id: "model1".to_owned(),
+        display_name: "model1".to_owned(),
+        context_window: 100_000,
+        max_output_tokens: None,
+        supports_image_input: false,
+    };
+    let state_dir = tempfile::tempdir().expect("create daemon state dir");
+    let cwd = tempfile::tempdir().expect("create session cwd");
+    let manager = SessionManager::with_providers(
+        SessionManagerConfig {
+            state_dir: state_dir.path().to_path_buf(),
+            callback_url: "http://127.0.0.1:0".to_owned(),
+            user_rap_config: None,
+            id_source: Arc::new(SequentialIdSource::new()),
+        },
+        vec![(
+            "provider1".to_owned(),
+            Arc::new(SingleModelProvider::new(entry, model)) as Arc<dyn ModelProvider>,
+        )],
+        vec![],
+    )
+    .await
+    .expect("build session manager");
+
+    let mut emit = |_message| async {};
+    let session_id = manager
+        .create_session(cwd.path(), model1_ref(), &mut emit)
+        .await
+        .expect("create session");
+    let (client_tx, client_rx) = mpsc::unbounded_channel();
+    manager
+        .attach_client(&session_id, client_tx, false, true)
+        .await;
+    (manager, session_id, client_rx, ctrl, (state_dir, cwd))
+}
+
+/// Wait until the client observes a `TextChunk` from `thread_id`.
+async fn wait_for_text_chunk_from(
+    rx: &mut mpsc::UnboundedReceiver<DaemonMessage>,
+    thread_id: &ThreadId<str>,
+) {
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for a text chunk")
+            .expect("client channel closed")
+        {
+            DaemonMessage::TextChunk {
+                thread_id: Some(tid),
+                ..
+            } if tid.id == *thread_id => break,
+            _ => {}
+        }
+    }
+}
+
+/// Poll until the session has no active threads, failing after a timeout.
+async fn wait_for_session_idle(manager: &SessionManager, session_id: &ThreadId<str>) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !manager.is_session_idle(session_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the agent kept running after the session was shut down (never went idle)");
+}
+
+/// Regression test for issue #131: shutting a session down while its root
+/// thread's completion is streaming must interrupt that completion: the
+/// thread must not keep consuming model output, act on a tool call the model
+/// produces after the shutdown, or loop back for another round.
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_interrupts_in_flight_root_completion() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (manager, session_id, mut client_rx, mut ctrl, _dirs) =
+                manager_with_attached_session().await;
+
+            manager
+                .send_input((InputMessage::user_text(session_id.clone(), "go"), None))
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_text("working...");
+            wait_for_text_chunk_from(&mut client_rx, &session_id).await;
+
+            // The user picks "Shut down agent".
+            manager.cleanup_session(&session_id).await;
+
+            // The model's stream carries on producing output: a tool call that,
+            // if acted upon, spawns a child and loops the root back for another
+            // round. A stopped agent must ignore all of it.
+            ctrl.send_tool_call(
+                "tc-spawn",
+                "spawn_thread",
+                serde_json::json!({
+                    "instructions": "keep going",
+                    "child_of": [session_id.as_str()],
+                }),
+            );
+            ctrl.finish();
+
+            wait_for_session_idle(&manager, &session_id).await;
+            assert!(
+                ctrl.try_next_request().is_none(),
+                "the model must not receive further requests after shutdown"
+            );
+            assert!(
+                manager
+                    .conversation_store
+                    .get_open_subthreads(&session_id)
+                    .is_empty(),
+                "no child thread may be spawned after shutdown"
+            );
+        })
+        .await;
+}
+
+/// Regression test for issue #131: shutting a session down must stop its live
+/// child threads too, not just the root: a child mid-completion is
+/// interrupted and does not act on later model output.
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_interrupts_live_child_threads() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (manager, session_id, mut client_rx, mut ctrl, _dirs) =
+                manager_with_attached_session().await;
+
+            // Root spawns a child, then finishes its own round and idles.
+            manager
+                .send_input((
+                    InputMessage::user_text(session_id.clone(), "spawn a child"),
+                    None,
+                ))
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_tool_call(
+                "tc-spawn",
+                "spawn_thread",
+                serde_json::json!({
+                    "instructions": "do the sub-task",
+                    "child_of": [session_id.as_str()],
+                }),
+            );
+            ctrl.finish();
+            let followup = ctrl.next_request().await;
+            assert!(
+                last_tool_result_text(&followup).contains("successfully spawned"),
+                "expected the root's loop-back round"
+            );
+            ctrl.send_text("waiting for the child");
+            ctrl.finish();
+
+            // The child starts working and is left mid-completion.
+            let child_req = ctrl.next_request().await;
+            assert!(
+                last_tool_result_text(&child_req).contains("You are now INSIDE"),
+                "expected the child's first round"
+            );
+            let open = manager.conversation_store.get_open_subthreads(&session_id);
+            assert_eq!(open.len(), 1, "exactly one open child thread: {open:?}");
+            let child_id = open[0].thread_id.id.clone();
+            ctrl.send_text("child working...");
+            wait_for_text_chunk_from(&mut client_rx, &child_id).await;
+
+            // The user picks "Shut down agent".
+            manager.cleanup_session(&session_id).await;
+
+            // The child's stream carries on: a tool call that would spawn a
+            // grandchild and loop the child back for another round.
+            ctrl.send_tool_call(
+                "tc-grandchild",
+                "spawn_thread",
+                serde_json::json!({
+                    "instructions": "keep going",
+                    "child_of": [session_id.as_str(), child_id.as_str()],
+                }),
+            );
+            ctrl.finish();
+
+            wait_for_session_idle(&manager, &session_id).await;
+            assert!(
+                ctrl.try_next_request().is_none(),
+                "the model must not receive further requests after shutdown"
+            );
+        })
+        .await;
+}
+
+/// The text of the last tool result in a request's history (empty if the
+/// last message is not a tool result).
+fn last_tool_result_text(req: &infinity_provider_protocol::CompletionRequest) -> String {
+    match req.chat_history.last() {
+        Some(infinity_provider_protocol::message::Message::User { content }) => content
+            .iter()
+            .filter_map(|c| match c {
+                UserContent::ToolResult(r) => Some(r.content.iter().filter_map(|c| match c {
+                    infinity_provider_protocol::message::ToolResultContent::Text(t) => {
+                        Some(t.text.as_str())
+                    }
+                    _ => None,
+                })),
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 /// Inputs a thread is holding while a completion streams — here, an event
 /// that arrived mid-stream and was queued behind the round — are journaled
 /// durably as soon as the driver receives them, so a process that dies

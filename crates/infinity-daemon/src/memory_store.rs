@@ -1372,6 +1372,31 @@ impl ConversationStore for PersistentConversationStore {
         Ok(self.core.get_thread_parent_info(thread_id).await?)
     }
 
+    async fn get_open_child_threads(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<Vec<ThreadId>, MemoryError> {
+        // The children list is daemon-side bookkeeping (the core store only
+        // knows the threads loaded so far); each child's closed flag lives in
+        // the core store once its metadata is loaded.
+        self.ensure_thread_metadata_loaded(thread_id)?;
+        let children = {
+            let extras = self.extras.lock().expect("bug: mutex poisoned");
+            extras
+                .get(thread_id)
+                .map(|e| e.children.clone())
+                .unwrap_or_default()
+        };
+        let mut open = Vec::with_capacity(children.len());
+        for child in children {
+            self.ensure_thread_metadata_loaded(&child)?;
+            if !self.core.is_thread_closed(&child).await? {
+                open.push(child);
+            }
+        }
+        Ok(open)
+    }
+
     async fn get_ancestor_chain(
         &self,
         thread_id: &ThreadId<str>,

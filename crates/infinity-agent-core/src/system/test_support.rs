@@ -291,6 +291,18 @@ pub(crate) async fn collect_until_finished(rx: &mut mpsc::UnboundedReceiver<Evt>
     texts
 }
 
+/// Collect rounds until the one whose text contains `needle` has finished:
+/// use it before sending a thread more user text, which would otherwise
+/// interrupt a round whose output the driver has not consumed yet.
+pub(crate) async fn wait_for_round_containing(rx: &mut mpsc::UnboundedReceiver<Evt>, needle: &str) {
+    loop {
+        let texts = collect_until_finished(rx).await;
+        if texts.iter().any(|t| t.contains(needle)) {
+            return;
+        }
+    }
+}
+
 /// Wait until all live drivers have exited (draining lifecycle
 /// notifications until the active set is empty).
 pub(crate) async fn wait_idle<Sub: Send + 'static>(running: &mut RunningSystem<Sub>) {

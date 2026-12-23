@@ -482,6 +482,20 @@ impl ConversationStore for DsqlConversationStore {
         }
     }
 
+    async fn get_open_child_threads(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<Vec<ThreadId>, DsqlError> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            r#"SELECT thread_id FROM thread_hierarchy WHERE parent_thread_id = $1 AND closed = FALSE"#,
+        )
+        .bind(thread_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| DsqlError(format!("Failed to list open child threads: {}", e)))?;
+        Ok(rows.into_iter().map(|(id,)| ThreadId::from(id)).collect())
+    }
+
     async fn get_ancestor_chain(
         &self,
         thread_id: &ThreadId<str>,

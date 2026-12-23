@@ -71,8 +71,9 @@ pub struct SessionManagerConfig {
 /// The agent system itself never shuts down: threads idle out individually
 /// and respawn on demand, so message delivery never races a teardown. What
 /// starts and stops with session activity are the session's RAP tool servers,
-/// managed lazily by [`SessionRapManager`] — "shutting down" a session just
-/// means stopping its servers (they reboot transparently on the next tool
+/// managed lazily by [`SessionRapManager`] — "shutting down" a session means
+/// interrupting its thread tree (see [`SessionManager::cleanup_session`]),
+/// stopping its servers (they reboot transparently on the next tool
 /// invocation) and flagging it in the session store.
 pub struct SessionManager {
     pub session_store: SessionStoreHandle,
@@ -672,16 +673,41 @@ impl SessionManager {
         result
     }
 
-    /// Shut down a session: stop its RAP servers, drop its cached toolset
-    /// (so a later restart re-reads the RAP config), clear pending choices,
-    /// and mark it shut down in the store.
+    /// Shut down a session: mark it shut down in the store, interrupt every
+    /// thread of its tree, clear pending choices, stop its RAP servers and
+    /// drop its cached toolset (so a later restart re-reads the RAP config).
     ///
-    /// The agent system keeps running — a thread that is mid-completion
-    /// finishes and flushes its turn, then parks. Sending new user input
-    /// clears the flag and picks the session back up (its servers reboot
-    /// lazily); RAP callbacks arriving while shut down are ignored.
+    /// The agent system keeps running, but the session's threads stop: the
+    /// recursive interrupt cancels an in-flight completion (keeping the
+    /// partial turn), settles pending tool calls as interrupted, and drops
+    /// queued events, in the root and in every open descendant; the drivers
+    /// then idle out. The flag is set *before* the interrupt is sent so that
+    /// no event (a late tool result, a subscription event) can revive a
+    /// thread behind it: the router refuses event-style input for a shut
+    /// down session. Sending new user input clears the flag and picks the
+    /// session back up (its servers reboot lazily).
     #[tracing::instrument(skip(self))]
     pub async fn cleanup_session(&self, session_id: &ThreadId<str>) {
+        {
+            let mut store = self.session_store.lock().await;
+            if store.sessions.contains_key(session_id) {
+                store.mark_shut_down(session_id);
+                if let Err(error) = store.save() {
+                    tracing::warn!(%error, "failed to persist the shut down flag");
+                }
+            } else {
+                tracing::warn!("Session not found");
+            }
+        }
+        if !self
+            .send_input((
+                InputMessage::interrupt_recursively(session_id.to_owned()),
+                None,
+            ))
+            .await
+        {
+            tracing::error!("failed to interrupt the session's threads");
+        }
         if let Err(error) = self
             .state_store
             .clear_pending_choices_for_session(session_id)
@@ -690,14 +716,7 @@ impl SessionManager {
             tracing::error!(%error, "failed to clear pending choices for {session_id}");
         }
         self.rap_manager.evict_session(session_id).await;
-        let mut store = self.session_store.lock().await;
-        if store.sessions.contains_key(session_id) {
-            store.mark_shut_down(session_id);
-            let _ = store.save();
-            tracing::info!("Cleanup complete");
-        } else {
-            tracing::warn!("Session not found");
-        }
+        tracing::info!("Cleanup complete");
     }
 
     /// Returns true if the session has no active threads: none with a live
