@@ -17,6 +17,12 @@ pub type BroadcastClients = Arc<std::sync::Mutex<Vec<mpsc::UnboundedSender<Daemo
 pub struct RemoteConfig {
     pub name: infinity_protocol::RemoteName,
     pub ssh_args: Vec<String>,
+    /// Connect to the remote daemon's unix socket at this local path instead
+    /// of tunneling over SSH (e.g. a daemon in a container with a mounted
+    /// socket, or an in-process daemon in tests). Migration still uses
+    /// `ssh_args`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<std::path::PathBuf>,
 }
 
 pub fn load_remotes_config() -> Vec<RemoteConfig> {
@@ -27,18 +33,18 @@ pub fn load_remotes_config() -> Vec<RemoteConfig> {
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum RemoteStatus {
-    Connecting,
-    Connected,
-    Disconnected(String),
-}
+pub use infinity_protocol::RemoteStatus;
 
 pub struct RemoteState {
+    /// Connection status; the `Connected` variant carries the remote's model
+    /// catalog from its `Welcome`.
     pub status: RemoteStatus,
     pub sessions: HashMap<infinity_protocol::ThreadRef, SessionInfo>,
     /// Local socket path for the SSH tunnel (set when connected).
     pub local_sock: Option<std::path::PathBuf>,
+    /// Signals the control worker to tear down the current tunnel (`local_sock`)
+    /// and reconnect immediately. Set and cleared together with `local_sock`.
+    reset: Option<Arc<tokio::sync::Notify>>,
     /// SSH args for this remote.
     pub ssh_args: Vec<String>,
 }
@@ -48,6 +54,7 @@ type RemoteMap = Arc<std::sync::Mutex<HashMap<infinity_protocol::RemoteName, Rem
 #[derive(Clone)]
 pub struct RemoteDaemons {
     remotes: RemoteMap,
+    broadcast_clients: BroadcastClients,
 }
 
 impl RemoteDaemons {
@@ -60,19 +67,21 @@ impl RemoteDaemons {
                     status: RemoteStatus::Connecting,
                     sessions: HashMap::new(),
                     local_sock: None,
+                    reset: None,
                     ssh_args: cfg.ssh_args.clone(),
                 },
             );
-            let name = cfg.name.clone();
-            let ssh_args = cfg.ssh_args.clone();
             let map = remotes.clone();
             let bc = broadcast_clients.clone();
             tokio::task::spawn_local(rap_protocol::log_panic(
                 "remote_control_worker",
-                control_worker(name, ssh_args, map, bc),
+                control_worker(cfg.clone(), map, bc),
             ));
         }
-        Self { remotes }
+        Self {
+            remotes,
+            broadcast_clients,
+        }
     }
 
     /// Collect all remote sessions with prefixed IDs (used for initial Welcome).
@@ -80,7 +89,7 @@ impl RemoteDaemons {
         let map = self.remotes.lock().expect("bug: mutex poisoned");
         let mut result = HashMap::new();
         for (remote_name, state) in map.iter() {
-            if !matches!(state.status, RemoteStatus::Connected) {
+            if !matches!(state.status, RemoteStatus::Connected { .. }) {
                 continue;
             }
             for (sid, info) in &state.sessions {
@@ -144,19 +153,18 @@ impl RemoteDaemons {
                 .ok_or_else(|| format!("remote '{remote_name}' is not connected"))?
         };
 
-        let stream = UnixStream::connect(&local_sock)
-            .await
-            .map_err(|e| format!("connect to tunnel failed: {e}"))?;
-        let mut framed = Framed::new(stream, length_delimited_codec());
-
-        // Read and discard Welcome
-        let first = framed
-            .next()
-            .await
-            .ok_or("remote closed before Welcome")?
-            .map_err(|e| format!("read error: {e}"))?;
-        let _welcome: DaemonMessage =
-            serde_json::from_slice(&first).map_err(|e| format!("invalid Welcome: {e}"))?;
+        // A failure here means the tunnel the control worker reported as
+        // connected is broken (e.g. the remote daemon went away, or SSH can no
+        // longer open channels). Mark the remote as down so clients stop
+        // targeting it, and have the control worker reconnect right away; its
+        // `RemotesUpdated` broadcast tells clients when to try again.
+        let framed = match open_tunnel_channel(&local_sock).await {
+            Ok(framed) => framed,
+            Err(e) => {
+                self.mark_tunnel_broken(remote_name, &local_sock, &e);
+                return Err(e);
+            }
+        };
 
         let (client_tx, mut client_rx) = mpsc::unbounded_channel::<ClientMessage>();
         let (daemon_tx, daemon_rx) = mpsc::unbounded_channel::<DaemonMessage>();
@@ -207,6 +215,41 @@ impl RemoteDaemons {
         Ok((client_tx, daemon_rx))
     }
 
+    /// Mark the remote's tunnel at `local_sock` as broken: report the remote as
+    /// disconnected and wake its control worker to reconnect. No-op if the
+    /// control worker has already replaced that tunnel.
+    fn mark_tunnel_broken(
+        &self,
+        remote_name: &infinity_protocol::RemoteName,
+        local_sock: &std::path::Path,
+        error: &BoxError,
+    ) {
+        tracing::warn!("Remote '{remote_name}' tunnel is broken: {error}");
+        {
+            let mut map = self.remotes.lock().expect("bug: mutex poisoned");
+            let Some(state) = map.get_mut(remote_name) else {
+                return;
+            };
+            if state.local_sock.as_deref() != Some(local_sock) {
+                return;
+            }
+            state.status = RemoteStatus::Disconnected {
+                reason: error.to_string(),
+            };
+            state.sessions.clear();
+            state.local_sock = None;
+            if let Some(reset) = state.reset.take() {
+                reset.notify_one();
+            }
+        }
+        broadcast(
+            &self.broadcast_clients,
+            DaemonMessage::RemotesUpdated {
+                remotes: build_remote_info_list(&self.remotes),
+            },
+        );
+    }
+
     /// Get the SSH args for a remote by name.
     pub fn get_ssh_args(&self, remote_name: &infinity_protocol::RemoteName) -> Option<Vec<String>> {
         let map = self.remotes.lock().expect("bug: mutex poisoned");
@@ -217,6 +260,26 @@ impl RemoteDaemons {
     pub fn remote_info_list(&self) -> Vec<infinity_protocol::RemoteInfo> {
         build_remote_info_list(&self.remotes)
     }
+}
+
+/// Open a new channel through an established SSH tunnel and consume the
+/// remote daemon's `Welcome`.
+async fn open_tunnel_channel(
+    local_sock: &std::path::Path,
+) -> Result<Framed<UnixStream, LengthDelimitedCodec>, BoxError> {
+    let stream = UnixStream::connect(local_sock)
+        .await
+        .map_err(|e| format!("connect to tunnel failed: {e}"))?;
+    let mut framed = Framed::new(stream, length_delimited_codec());
+
+    let first = framed
+        .next()
+        .await
+        .ok_or("remote closed before Welcome")?
+        .map_err(|e| format!("read error: {e}"))?;
+    let _welcome: DaemonMessage =
+        serde_json::from_slice(&first).map_err(|e| format!("invalid Welcome: {e}"))?;
+    Ok(framed)
 }
 
 /// SSH-forward a remote port to a local port.
@@ -364,6 +427,24 @@ struct SshTunnel {
     local_sock: std::path::PathBuf,
 }
 
+/// How the control worker reaches a remote daemon; per-session connections
+/// reuse its local socket.
+enum Tunnel {
+    /// An SSH `-L` tunnel, torn down on drop.
+    Ssh(SshTunnel),
+    /// The remote daemon's socket, reachable directly.
+    Direct(std::path::PathBuf),
+}
+
+impl Tunnel {
+    fn local_sock(&self) -> &std::path::Path {
+        match self {
+            Tunnel::Ssh(tunnel) => &tunnel.local_sock,
+            Tunnel::Direct(sock) => sock,
+        }
+    }
+}
+
 impl Drop for SshTunnel {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.local_sock);
@@ -445,11 +526,11 @@ async fn open_remote_connection(
 /// Long-running control worker for a single remote daemon.
 /// Maintains the connection and directly broadcasts prefixed SessionsUpdated.
 async fn control_worker(
-    name: infinity_protocol::RemoteName,
-    ssh_args: Vec<String>,
+    cfg: RemoteConfig,
     remotes: RemoteMap,
     broadcast_clients: BroadcastClients,
 ) {
+    let name = cfg.name.clone();
     loop {
         {
             let mut map = remotes.lock().expect("bug: mutex poisoned");
@@ -465,49 +546,81 @@ async fn control_worker(
             );
         }
 
-        match control_worker_inner(&name, &ssh_args, &remotes, &broadcast_clients).await {
-            Ok(()) => {
+        let reason = match control_worker_inner(&cfg, &remotes, &broadcast_clients).await {
+            Ok(ControlExit::Reset) => {
+                // A client found the tunnel broken and already reported the
+                // remote as disconnected; reconnect promptly. The short floor
+                // keeps a remote whose control connection works but whose
+                // session channels keep failing from cycling in a hot loop
+                // (each reconnect reports it connected, prompting clients to
+                // Connect and fail again).
+                tracing::info!("Remote '{}' tunnel reset, reconnecting", name);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                continue;
+            }
+            Ok(ControlExit::Closed) => {
                 tracing::info!("Remote '{}' control connection closed cleanly", name);
+                "connection closed".to_owned()
             }
             Err(e) => {
                 tracing::warn!("Remote '{}' control connection failed: {e}", name);
-                let mut map = remotes.lock().expect("bug: mutex poisoned");
-                if let Some(state) = map.get_mut(&name) {
-                    state.status = RemoteStatus::Disconnected(e.to_string());
-                    state.sessions.clear();
-                    state.local_sock = None;
-                }
-                drop(map);
-                broadcast(
-                    &broadcast_clients,
-                    DaemonMessage::RemotesUpdated {
-                        remotes: build_remote_info_list(&remotes),
-                    },
-                );
+                e.to_string()
+            }
+        };
+
+        // The tunnel is gone either way: stop advertising it so clients don't
+        // try (and fail) to connect through a dead socket.
+        {
+            let mut map = remotes.lock().expect("bug: mutex poisoned");
+            if let Some(state) = map.get_mut(&name) {
+                state.status = RemoteStatus::Disconnected { reason };
+                state.sessions.clear();
+                state.local_sock = None;
+                state.reset = None;
             }
         }
+        broadcast(
+            &broadcast_clients,
+            DaemonMessage::RemotesUpdated {
+                remotes: build_remote_info_list(&remotes),
+            },
+        );
 
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
 }
 
+/// Why a control connection ended without an error.
+enum ControlExit {
+    /// The remote closed the connection.
+    Closed,
+    /// A client found the tunnel broken and requested a reconnect.
+    Reset,
+}
+
 async fn control_worker_inner(
-    name: &infinity_protocol::RemoteName,
-    ssh_args: &[String],
+    cfg: &RemoteConfig,
     remotes: &RemoteMap,
     broadcast_clients: &BroadcastClients,
-) -> Result<(), BoxError> {
-    let (mut framed, _tunnel) = open_remote_connection(ssh_args).await?;
+) -> Result<ControlExit, BoxError> {
+    let name = &cfg.name;
+    let (mut framed, tunnel) = match &cfg.socket {
+        Some(sock) => {
+            let stream = UnixStream::connect(sock)
+                .await
+                .map_err(|e| format!("connect to {} failed: {e}", sock.display()))?;
+            (
+                Framed::new(stream, length_delimited_codec()),
+                Tunnel::Direct(sock.clone()),
+            )
+        }
+        None => {
+            let (framed, tunnel) = open_remote_connection(&cfg.ssh_args).await?;
+            (framed, Tunnel::Ssh(tunnel))
+        }
+    };
 
     tracing::info!("Established remote connection to {name}");
-
-    // Store the tunnel's local socket path so connect_remote_session can reuse it.
-    {
-        let mut map = remotes.lock().expect("bug: mutex poisoned");
-        if let Some(state) = map.get_mut(name) {
-            state.local_sock = Some(_tunnel.local_sock.clone());
-        }
-    }
 
     // Read Welcome
     let first = framed
@@ -518,18 +631,31 @@ async fn control_worker_inner(
     let welcome: DaemonMessage =
         serde_json::from_slice(&first).map_err(|e| format!("invalid Welcome: {e}"))?;
 
-    let DaemonMessage::Welcome { sessions, .. } = welcome else {
+    let DaemonMessage::Welcome {
+        sessions,
+        available_models,
+        failed_providers,
+        ..
+    } = welcome
+    else {
         return Err("expected Welcome as first message".into());
     };
 
     tracing::debug!("Received remote sessions {:?}", &sessions);
 
-    // Update state and broadcast prefixed sessions
+    // Update state and broadcast prefixed sessions. Storing the tunnel's local
+    // socket path lets connect_remote_session reuse it.
     let prefixed = prefix_sessions(name, sessions.clone());
+    let reset = Arc::new(tokio::sync::Notify::new());
     {
         let mut map = remotes.lock().expect("bug: mutex poisoned");
         if let Some(state) = map.get_mut(name) {
-            state.status = RemoteStatus::Connected;
+            state.local_sock = Some(tunnel.local_sock().to_owned());
+            state.reset = Some(reset.clone());
+            state.status = RemoteStatus::Connected {
+                available_models,
+                failed_providers,
+            };
             state.sessions = sessions;
         }
     }
@@ -546,7 +672,14 @@ async fn control_worker_inner(
     tracing::info!("Remote '{}' connected", name);
 
     // Listen for SessionsUpdated
-    while let Some(frame) = framed.next().await {
+    loop {
+        let frame = tokio::select! {
+            frame = framed.next() => frame,
+            () = reset.notified() => return Ok(ControlExit::Reset),
+        };
+        let Some(frame) = frame else {
+            return Ok(ControlExit::Closed);
+        };
         let bytes = frame.map_err(|e| format!("read error: {e}"))?;
         let msg: DaemonMessage =
             serde_json::from_slice(&bytes).map_err(|e| format!("parse error: {e}"))?;
@@ -566,8 +699,6 @@ async fn control_worker_inner(
             );
         }
     }
-
-    Ok(())
 }
 
 fn build_remote_info_list(remotes: &RemoteMap) -> Vec<infinity_protocol::RemoteInfo> {
@@ -575,11 +706,7 @@ fn build_remote_info_list(remotes: &RemoteMap) -> Vec<infinity_protocol::RemoteI
     map.iter()
         .map(|(name, state)| infinity_protocol::RemoteInfo {
             name: name.clone(),
-            status: match &state.status {
-                RemoteStatus::Connecting => "connecting".to_owned(),
-                RemoteStatus::Connected => "connected".to_owned(),
-                RemoteStatus::Disconnected(reason) => format!("disconnected: {reason}"),
-            },
+            status: state.status.clone(),
         })
         .collect()
 }

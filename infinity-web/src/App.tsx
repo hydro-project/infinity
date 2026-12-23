@@ -14,6 +14,10 @@ import {
   SunIcon,
   MoonIcon,
   MonitorIcon,
+  remoteModels,
+  remoteFailedProviders,
+  remoteOfThread,
+  remoteStatusKind,
 } from "infinity-ui";
 import type {
   ClientMessage,
@@ -22,6 +26,7 @@ import type {
   SessionInfo,
   ModelInfo,
   ModelRef,
+  ProviderFailure,
   RemoteInfo,
   SpinnerState,
   MessageItemType as MessageItem,
@@ -76,6 +81,7 @@ export function App() {
   }, []);
   const [sessions, setSessions] = useState<Record<string, SessionInfo>>({});
   const [models, setModels] = useState<ModelInfo[]>([]);
+  const [failedProviders, setFailedProviders] = useState<ProviderFailure[]>([]);
   const [modelName, setModelName] = useState("");
   const [providerName, setProviderName] = useState("");
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
@@ -122,38 +128,63 @@ export function App() {
   const sidebarDragging = useRef(false);
   // Track whether we've received Connected for the current session
   const [sessionConnected, setSessionConnected] = useState(false);
-  const connectRetryRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The session/thread we want to be attached to; re-sent after the WebSocket
+  // reconnects. The daemon closes the socket when it loses (or can't reach) a
+  // remote session, so this is how a failed remote connection gets retried.
+  const connectTargetRef = useRef<{
+    sessionId: string;
+    threadId: string | null;
+  } | null>(null);
+  // Latest remote statuses, readable synchronously from message handlers.
+  const remotesRef = useRef<RemoteInfo[]>([]);
+  // Set when Connect is deferred until the target's remote is connected;
+  // `RemotesUpdated` then sends it.
+  const awaitingRemoteRef = useRef(false);
 
-  const clearConnectRetry = useCallback(() => {
-    if (connectRetryRef.current) {
-      clearInterval(connectRetryRef.current);
-      connectRetryRef.current = null;
-    }
+  /** Whether the session's host (local, or its remote) can accept a Connect. */
+  const hostReady = useCallback((sessionId: string) => {
+    const remote = remoteOfThread(sessionId);
+    if (remote === null) return true;
+    const info = remotesRef.current.find((r) => r.name === remote);
+    return info !== undefined && remoteStatusKind(info.status) === "connected";
   }, []);
 
-  /** Send a Connect message and start a retry timer. */
+  /**
+   * Connect to the given session/thread. If it lives on a remote that is not
+   * connected, defer until `RemotesUpdated` reports it connected.
+   */
   const sendConnect = useCallback(
     (sessionId: string, threadId: string | null) => {
-      clearConnectRetry();
       setSessionConnected(false);
+      connectTargetRef.current = { sessionId, threadId };
+      if (!hostReady(sessionId)) {
+        awaitingRemoteRef.current = true;
+        return;
+      }
+      awaitingRemoteRef.current = false;
       sendRef.current({
         Connect: { root_thread_id: sessionId, thread_id: threadId },
       });
-      connectRetryRef.current = setInterval(() => {
-        sendRef.current({
-          Connect: { root_thread_id: sessionId, thread_id: threadId },
-        });
-      }, 5000);
     },
-    [clearConnectRetry],
+    [hostReady],
   );
 
-  useEffect(() => clearConnectRetry, [clearConnectRetry]);
+  /** Forget the connect target (explicit disconnect / new session). */
+  const clearConnectTarget = useCallback(() => {
+    connectTargetRef.current = null;
+    awaitingRemoteRef.current = false;
+  }, []);
 
   /** Check if a message's thread_id matches the thread we're currently viewing. */
   const isForCurrentView = useCallback(
     (msgThreadId: string | null) => {
-      const viewing = viewThreadId ?? threadRef.current;
+      // While still connecting, the target session counts as the view, so
+      // e.g. a failed Connect's error is shown.
+      const viewing =
+        viewThreadId ??
+        threadRef.current ??
+        connectTargetRef.current?.sessionId ??
+        null;
       // null thread_id = root, root_thread_id = root
       return msgThreadId === null || msgThreadId === viewing;
     },
@@ -225,16 +256,21 @@ export function App() {
               default_context_window: number;
               provider_name: string;
               remotes: RemoteInfo[];
+              failed_providers?: ProviderFailure[];
             }>(m);
             setSessions(p.sessions);
             setModels(p.available_models);
+            setFailedProviders(p.failed_providers ?? []);
             setModelName(p.default_model_name);
             setProviderName(p.provider_name);
             setContextWindow(p.default_context_window);
-            setRemotes(p.remotes ?? []);
-            // Re-connect to the session we were viewing before the WS dropped
-            if (sessionRef.current) {
-              sendConnect(sessionRef.current, viewThreadId);
+            remotesRef.current = p.remotes ?? [];
+            setRemotes(remotesRef.current);
+            // Re-connect to the session we were viewing (or connecting to)
+            // before the WS dropped.
+            const target = connectTargetRef.current;
+            if (target) {
+              sendConnect(target.sessionId, target.threadId);
             }
             break;
           }
@@ -250,11 +286,19 @@ export function App() {
             }>(m);
             sessionRef.current = p.root_thread_id;
             threadRef.current = p.thread_id;
+            // Sessions attached without a Connect (CreateSession) become the
+            // reconnect target too.
+            if (connectTargetRef.current?.sessionId !== p.root_thread_id) {
+              connectTargetRef.current = {
+                sessionId: p.root_thread_id,
+                threadId: null,
+              };
+            }
+            awaitingRemoteRef.current = false;
             setModelName(p.model_name);
             setProviderName(p.provider_id);
             setContextWindow(p.context_window);
             setTotalTokens(p.total_tokens_used);
-            clearConnectRetry();
             setSessionConnected(true);
             // Flush pending inputs
             for (const text of pendingInputRef.current) {
@@ -570,7 +614,16 @@ export function App() {
             break;
           case "RemotesUpdated": {
             const p = msgPayload<{ remotes: RemoteInfo[] }>(m);
+            remotesRef.current = p.remotes;
             setRemotes(p.remotes);
+            const target = connectTargetRef.current;
+            if (
+              awaitingRemoteRef.current &&
+              target &&
+              hostReady(target.sessionId)
+            ) {
+              sendConnect(target.sessionId, target.threadId);
+            }
             break;
           }
           case "MigrateStarted": {
@@ -584,6 +637,7 @@ export function App() {
             }>(m);
             if (sessionRef.current === p.root_thread_id) {
               sendRef.current("Disconnect");
+              clearConnectTarget();
               sessionRef.current = null;
               threadRef.current = null;
               threadStackRef.current = [];
@@ -618,7 +672,8 @@ export function App() {
       finishAssistant,
       isForCurrentView,
       sendConnect,
-      clearConnectRetry,
+      hostReady,
+      clearConnectTarget,
     ],
   );
 
@@ -697,9 +752,9 @@ export function App() {
     setActiveTab(null);
     setChatAsTab(false);
     streamingRef.current = false;
-    clearConnectRetry();
+    clearConnectTarget();
     setSessionConnected(false);
-  }, [send, clearConnectRetry]);
+  }, [send, clearConnectTarget]);
 
   const handleNewSession = useCallback(() => {
     if (sessionRef.current) {
@@ -716,10 +771,10 @@ export function App() {
     setActiveTab(null);
     setChatAsTab(false);
     streamingRef.current = false;
-    clearConnectRetry();
+    clearConnectTarget();
     setSessionConnected(false);
     setNewSessionPickerOpen(true);
-  }, [send, clearConnectRetry]);
+  }, [send, clearConnectTarget]);
 
   const handleNewSessionConfirm = useCallback(
     (destination: string | null, cwd: string) => {
@@ -781,6 +836,20 @@ export function App() {
 
   const currentHost =
     (sessionRef.current && sessions[sessionRef.current]?.remote) ?? null;
+
+  // The model picker must list the models of the daemon that actually runs
+  // the active session: a remote daemon may have a different provider/model
+  // catalog than the local one.
+  const currentModels: ModelInfo[] = (() => {
+    if (!currentHost) return models;
+    const remote = remotes.find((r) => r.name === currentHost);
+    return remote ? remoteModels(remote.status) : [];
+  })();
+  const currentFailedProviders: ProviderFailure[] = (() => {
+    if (!currentHost) return failedProviders;
+    const remote = remotes.find((r) => r.name === currentHost);
+    return remote ? remoteFailedProviders(remote.status) : [];
+  })();
 
   const handleMigrateConfirm = useCallback(
     (destination: string | null, cwd: string) => {
@@ -1012,39 +1081,55 @@ export function App() {
             {modelName && " \u00b7 "}
             {Math.round(contextPct)}% context
           </span>
-          {modelMenuOpen && models.length > 0 && (
-            <div className={css.modelDropdown}>
-              <div className={css.modelDropdownPanel}>
-                {models.map((m) => {
-                  const selected =
-                    m.provider_id === providerName &&
-                    m.display_name === modelName;
-                  return (
-                    <button
-                      key={`${m.provider_id}/${m.model_id}`}
-                      className={css.modelOption}
-                      data-testid="model-option"
-                      data-selected={selected || undefined}
-                      onClick={() => handleModelSelect(m)}
+          {modelMenuOpen &&
+            (currentModels.length > 0 || currentFailedProviders.length > 0) && (
+              <div className={css.modelDropdown}>
+                <div className={css.modelDropdownPanel}>
+                  {currentModels.map((m) => {
+                    const selected =
+                      m.provider_id === providerName &&
+                      m.display_name === modelName;
+                    return (
+                      <button
+                        key={`${m.provider_id}/${m.model_id}`}
+                        className={css.modelOption}
+                        data-testid="model-option"
+                        data-selected={selected || undefined}
+                        onClick={() => handleModelSelect(m)}
+                      >
+                        <span className={css.modelOptionProvider}>
+                          {m.provider_id}
+                        </span>
+                        <span className={css.modelOptionName}>
+                          {m.display_name}
+                        </span>
+                        <span className={css.modelOptionCtx}>
+                          {formatContextSize(m.context_window)}
+                        </span>
+                        <span className={css.modelOptionCheck}>
+                          {selected ? "\u2713" : ""}
+                        </span>
+                      </button>
+                    );
+                  })}
+                  {currentFailedProviders.map((f) => (
+                    <div
+                      key={`failed/${f.provider_id}`}
+                      className={css.modelFailure}
+                      data-testid="model-provider-failure"
+                      title={f.error}
                     >
                       <span className={css.modelOptionProvider}>
-                        {m.provider_id}
+                        {f.provider_id}
                       </span>
-                      <span className={css.modelOptionName}>
-                        {m.display_name}
+                      <span className={css.modelFailureText}>
+                        unavailable: {f.error}
                       </span>
-                      <span className={css.modelOptionCtx}>
-                        {formatContextSize(m.context_window)}
-                      </span>
-                      <span className={css.modelOptionCheck}>
-                        {selected ? "\u2713" : ""}
-                      </span>
-                    </button>
-                  );
-                })}
+                    </div>
+                  ))}
+                </div>
               </div>
-            </div>
-          )}
+            )}
         </div>
         {sessionRef.current && (
           <button

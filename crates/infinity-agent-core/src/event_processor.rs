@@ -14,7 +14,8 @@ use serde::Serialize;
 use tracing;
 
 use crate::message::{
-    InfinityMessage, InputMessage, InputMessageContent, SyntheticKind, TaggedSyntheticKind,
+    InfinityMessage, InputMessage, InputMessageContent, SyntheticKind, TOOL_CALL_INTERRUPTED_TEXT,
+    TaggedSyntheticKind,
 };
 use crate::system::AgentEvent;
 use crate::tools::{Tool, ToolContext};
@@ -121,10 +122,17 @@ pub enum CompletionEvent {
 
 // ── HistoryManager (unchanged from before) ──
 
+/// A history entry awaiting persistence.
 #[derive(Serialize, Clone)]
 pub struct PendingItem {
     message: InfinityMessage,
-    message_id: String,
+    /// The dedup id the entry arrived under, if it came in through
+    /// [`HistoryManager::handle_input`] (every input from the input queue,
+    /// including interrupt markers the driver injects). `None` for content
+    /// the history manager creates itself (model output, synthetic tool
+    /// results, the marker it appends when user text settles a tool call),
+    /// which can never be redelivered.
+    dedup_id: Option<String>,
 }
 
 /// Result of matching an incoming tool result against the history tail (see
@@ -145,6 +153,12 @@ pub struct HistoryManager<C: ConversationStore, S: StateStore> {
     pub root_thread_id: ThreadId,
     ancestor_chain: Vec<ThreadId>,
     pub history: RefCell<Vec<InfinityMessage>>,
+    /// Dedup ids of inputs handled during this process lifetime (persisted
+    /// or not). Ids persisted by an earlier incarnation are not preloaded;
+    /// they are looked up in the conversation store on demand by
+    /// [`Self::handle_input`] and cached here once seen. Written by
+    /// `handle_input`; [`Self::drop_unvalidated_user_inputs`] forgets the
+    /// ids it drops.
     processed_message_ids: RefCell<HashSet<String>>,
     metadata: RefCell<Option<serde_json::Value>>,
     // Un-persisted content moves through three phases:
@@ -185,6 +199,15 @@ pub struct HistoryManager<C: ConversationStore, S: StateStore> {
     /// subtracted when computing absolute store indices. Reset to 0 after
     /// compaction replaces ancestors with a summary.
     ancestor_prefix_len: Cell<usize>,
+    /// The compaction heading the in-memory view. Reasoning is recorded with
+    /// it and only replayed while it is unchanged.
+    context_watermark: RefCell<crate::message::ContextWatermark>,
+    /// The view's frozen top-level system prompt: the heading compaction's,
+    /// else the first [`InfinityMessage::SystemPrompt`] record. `None` only
+    /// until [`Self::ensure_system_prompt`] runs — the configured prompt is
+    /// only known once the thread's config (which tool servers contribute
+    /// to) is resolved. Compaction does not change it.
+    system_prompt: RefCell<Option<String>>,
 }
 
 impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
@@ -205,8 +228,14 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
             .cloned()
             .unwrap_or_else(|| thread_id.clone());
 
-        let (history, compacted_up_to, ancestor_prefix_len) = conversation_store
-            .load_history_with_ancestors(&thread_id)
+        let crate::traits::HistoryView {
+            history,
+            compacted_up_to,
+            ancestor_prefix_len,
+            watermark,
+            system_prompt,
+        } = conversation_store
+            .load_history_view(&thread_id)
             .await
             .map_err(|e| Box::new(e) as BoxError)?;
 
@@ -215,19 +244,13 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
             .await
             .unwrap_or(None);
 
-        let processed_message_ids = state_store
-            .get_processed_ids(&thread_id)
-            .await
-            .unwrap_or_default();
-
         Ok(Self {
             conversation_store,
             state_store,
             thread_id,
             root_thread_id,
             ancestor_chain,
-            history: RefCell::new(history),
-            processed_message_ids: RefCell::new(processed_message_ids),
+            processed_message_ids: RefCell::new(HashSet::new()),
             metadata: RefCell::new(metadata),
             pending_items: RefCell::new(Vec::new()),
             unvalidated_items: RefCell::new(Vec::new()),
@@ -235,10 +258,23 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
             interrupted_tool_calls: RefCell::new(Vec::new()),
             compacted_up_to: RefCell::new(compacted_up_to),
             ancestor_prefix_len: Cell::new(ancestor_prefix_len),
+            system_prompt: RefCell::new(system_prompt),
+            history: RefCell::new(history),
+            context_watermark: RefCell::new(watermark),
         })
     }
 
-    pub fn handle_content(
+    /// Fold an incoming input into history unless its dedup id has already
+    /// been processed — either during this process lifetime (tracked in
+    /// memory) or durably, by a previous incarnation of the thread (looked up
+    /// in the conversation store). Returns `false` for duplicates and for
+    /// inputs [`Self::handle_content`] ignores. This is the only place dedup
+    /// ids are checked and recorded.
+    ///
+    /// Anything this commits as known-safe (an interrupt marker settling a
+    /// tool call) is made durable by the step's commit barrier right after
+    /// the prepare phase, before the model is invoked.
+    pub async fn handle_input(
         &self,
         message: InfinityMessage,
         message_id: String,
@@ -247,7 +283,35 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
             tracing::info!("Message {} already processed, skipping", message_id);
             return Ok(false);
         }
+        if self
+            .conversation_store
+            .is_message_processed(&self.thread_id, &message_id)
+            .await
+            .map_err(|e| Box::new(e) as BoxError)?
+        {
+            tracing::info!("Message {} already persisted, skipping", message_id);
+            self.processed_message_ids.borrow_mut().insert(message_id);
+            return Ok(false);
+        }
+        let is_new = self.fold(message, Some(message_id.clone()))?;
+        self.processed_message_ids.borrow_mut().insert(message_id);
+        Ok(is_new)
+    }
 
+    /// Fold runtime-minted content (a synthetic tool result produced during a
+    /// completion round) into history, settling or interrupting a pending
+    /// tool call as appropriate. Returns `false` if the content was ignored
+    /// (a tool result for an already-answered or non-existent call).
+    ///
+    /// Such content carries no dedup id — it is created in-process and can
+    /// never be redelivered. Inputs from the input queue go through
+    /// [`Self::handle_input`] instead.
+    pub fn handle_content(&self, message: InfinityMessage) -> Result<bool, BoxError> {
+        self.fold(message, None)
+    }
+
+    /// Shared body of [`Self::handle_input`] and [`Self::handle_content`].
+    fn fold(&self, message: InfinityMessage, dedup_id: Option<String>) -> Result<bool, BoxError> {
         // SubscriptionEvent with an embedded invocation is self-contained —
         // treat it like a non-tool-result (may interrupt a pending call).
         let is_self_contained_subscription = matches!(
@@ -258,6 +322,7 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
             }
         );
 
+        let mut interrupts_tool_call = false;
         if !is_self_contained_subscription {
             if let Some(tool_result) = message.tool_result() {
                 match self.match_tool_result(&tool_result.id) {
@@ -267,7 +332,6 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
                             "Tool call {} already processed, ignoring duplicate",
                             tool_result.id
                         );
-                        self.processed_message_ids.borrow_mut().insert(message_id);
                         return Ok(false);
                     }
                     ToolResultMatch::NoPendingCall => {
@@ -279,14 +343,19 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
                     }
                 }
             } else {
-                self.interrupt_pending_tool_call();
+                interrupts_tool_call = self.interrupt_pending_tool_call(&message);
             }
         } else {
-            self.interrupt_pending_tool_call();
+            interrupts_tool_call = self.interrupt_pending_tool_call(&message);
         }
 
-        self.append_unvalidated(message, message_id.clone());
-        self.processed_message_ids.borrow_mut().insert(message_id);
+        if interrupts_tool_call && matches!(message, InfinityMessage::Interrupt) {
+            // The incoming marker is the one settling the call; same
+            // reasoning as in `interrupt_pending_tool_call`.
+            self.append_known_safe(message, dedup_id);
+        } else {
+            self.append_unvalidated(message, dedup_id);
+        }
         Ok(true)
     }
 
@@ -318,10 +387,36 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
         ToolResultMatch::NoPendingCall
     }
 
-    /// If the last history entry is an unanswered tool call, inject a
-    /// synthetic "interrupted" result. (A tool call at the tail is unanswered
-    /// by construction: its result would have been appended after it.)
-    fn interrupt_pending_tool_call(&self) {
+    /// If the last history entry is an unanswered tool call, the incoming
+    /// item interrupts it: record the call for cancellation and return
+    /// `true`. (A tool call at the tail is unanswered by construction: its
+    /// result would have been appended after it.)
+    ///
+    /// How the interruption is *recorded* depends on who caused it:
+    ///
+    /// * **User text** gets an explicit [`InfinityMessage::Interrupt`]
+    ///   appended here, committed as **known-safe** so the step's commit
+    ///   barrier persists it before the model is invoked or the tool is
+    ///   cancelled. The user stopping the agent must be durable
+    ///   even if the text itself is later dropped as oversized (a stopped
+    ///   agent is idle; it must not look like it was cut off mid-flight), and
+    ///   the marker renders to a fixed short token so it can never be the
+    ///   overflow cause. Committing it known-safe is sound because a tool
+    ///   call at the tail is committed model output, which implies every
+    ///   earlier input was already validated (asserted by
+    ///   [`Self::append_known_safe`]).
+    /// * **Events** (subscription events, child reports) get no marker: the
+    ///   event itself is the record, and `render_history` infers the
+    ///   interruption from it. Events are never dropped (overflow recovery
+    ///   placeholder-replaces them), so nothing is lost — and if the process
+    ///   dies before the event is validated, the persisted history ends on
+    ///   the bare tool call, which correctly reads as "in flight" to a
+    ///   future resume rather than as a deliberate stop.
+    /// * An incoming **interrupt marker** is appended by the caller (known-
+    ///   safe when it settles a call, otherwise unvalidated; see
+    ///   [`Self::drop_unvalidated_user_inputs`] for how it survives either
+    ///   way).
+    fn interrupt_pending_tool_call(&self, incoming: &InfinityMessage) -> bool {
         let last_call = self.history.borrow().last().and_then(|m| {
             if let InfinityMessage::ToolCall { call, .. } = m {
                 Some(call.clone())
@@ -329,25 +424,17 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
                 None
             }
         });
-        if let Some(tool_call) = last_call {
-            tracing::info!("Tool call {} interrupted by incoming message", tool_call.id);
-            self.interrupted_tool_calls
-                .borrow_mut()
-                .push(ToolCallId::from(tool_call.id.clone()));
-            let synthetic_result = InfinityMessage::ToolResult {
-                result: ToolResult {
-                    id: tool_call.id.clone(),
-                    call_id: tool_call.call_id.clone(),
-                    content: vec![ToolResultContent::Text(
-                        infinity_provider_protocol::message::Text {
-                            text: TOOL_CALL_INTERRUPTED_TEXT.to_owned(),
-                        },
-                    )],
-                },
-                display_segments: None,
-            };
-            self.append_unvalidated(synthetic_result, format!("{}-interrupted", tool_call.id));
+        let Some(tool_call) = last_call else {
+            return false;
+        };
+        tracing::info!("Tool call {} interrupted by incoming message", tool_call.id);
+        self.interrupted_tool_calls
+            .borrow_mut()
+            .push(ToolCallId::from(tool_call.id));
+        if matches!(incoming, InfinityMessage::User { .. }) {
+            self.append_known_safe(InfinityMessage::Interrupt, None);
         }
+        true
     }
 
     /// Buffer a streamed assistant chunk for the current turn. The chunk is
@@ -355,15 +442,15 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
     /// until the turn reaches a flush point ([`Self::flush_turn`]) or is
     /// discarded on failure ([`Self::discard_turn`]). This keeps partial,
     /// possibly-abandoned turns out of committed history.
+    ///
+    /// Reasoning is recorded with `watermark`, the one the producing request
+    /// was built under (see [`Self::model_history`]).
     pub fn handle_completion(
         &self,
         completion: &StreamChunk,
-        completion_id: String,
         display_as: Option<String>,
+        watermark: &crate::message::ContextWatermark,
     ) {
-        if self.processed_message_ids.borrow().contains(&completion_id) {
-            return;
-        }
         // Coalesce consecutive streamed text chunks into a single buffer entry
         // so that a multi-chunk assistant response is persisted as one message
         // rather than one row per chunk (which blows up disk usage).
@@ -373,11 +460,10 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
             return;
         }
         let infinity_message = match completion {
-            StreamChunk::Text(text) => InfinityMessage::Assistant {
-                content: AssistantContent::text(text.clone()),
-            },
+            StreamChunk::Text(text) => InfinityMessage::assistant_text(text.clone()),
             StreamChunk::Reasoning(r) => InfinityMessage::Assistant {
                 content: AssistantContent::Reasoning(r.clone()),
+                context_watermark: Some(watermark.clone()),
             },
             StreamChunk::ToolCall(call) => InfinityMessage::ToolCall {
                 call: call.clone(),
@@ -391,7 +477,7 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
         };
         self.turn_buffer.borrow_mut().push(PendingItem {
             message: infinity_message,
-            message_id: completion_id,
+            dedup_id: None,
         });
     }
 
@@ -407,7 +493,7 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
     pub fn flush_turn(&self) {
         let drained = std::mem::take(&mut *self.turn_buffer.borrow_mut());
         for item in drained {
-            self.append_known_safe(item.message, item.message_id);
+            self.append_known_safe(item.message, item.dedup_id);
         }
     }
 
@@ -421,7 +507,7 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
             // entry between two reasoning blocks must not strand the earlier
             // one), stopping at the first non-empty text or any other content.
             while let Some(PendingItem {
-                message: InfinityMessage::Assistant { content },
+                message: InfinityMessage::Assistant { content, .. },
                 ..
             }) = buffer.last()
             {
@@ -465,23 +551,22 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
     /// result) to the in-memory history. The item is not persistable yet:
     /// it stays in `unvalidated_items` until the model produces output for
     /// it (see [`Self::mark_inputs_model_validated`]).
-    fn append_unvalidated(&self, message: InfinityMessage, message_id: String) {
+    fn append_unvalidated(&self, message: InfinityMessage, dedup_id: Option<String>) {
         assert!(
             self.turn_buffer.borrow().is_empty(),
             "bug: append_unvalidated called with un-flushed turn_buffer content"
         );
 
         self.history.borrow_mut().push(message.clone());
-        self.unvalidated_items.borrow_mut().push(PendingItem {
-            message,
-            message_id,
-        });
+        self.unvalidated_items
+            .borrow_mut()
+            .push(PendingItem { message, dedup_id });
     }
 
     /// Append *model-produced* content (assistant text/reasoning, tool
     /// calls) to the in-memory history and the known-safe persistence
     /// queue.
-    fn append_known_safe(&self, message: InfinityMessage, message_id: String) {
+    fn append_known_safe(&self, message: InfinityMessage, dedup_id: Option<String>) {
         assert!(
             self.turn_buffer.borrow().is_empty(),
             "bug: append_known_safe called with un-flushed turn_buffer content"
@@ -496,10 +581,9 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
         );
 
         self.history.borrow_mut().push(message.clone());
-        self.pending_items.borrow_mut().push(PendingItem {
-            message,
-            message_id,
-        });
+        self.pending_items
+            .borrow_mut()
+            .push(PendingItem { message, dedup_id });
     }
 
     /// Promote all unvalidated inputs to the known-safe persistence queue.
@@ -520,7 +604,10 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
     /// Drop all unvalidated *user* inputs: items that are neither tool
     /// results nor subscription events (those are placeholder-replaceable,
     /// see [`Self::replace_unvalidated_tool_results`], and answering a tool
-    /// call is always better than stranding it). Dropped items are removed
+    /// call is always better than stranding it) nor interrupt markers (an
+    /// interruption happened regardless of what becomes of the input that
+    /// caused it, and the marker cannot be the overflow cause). Dropped
+    /// items are removed
     /// from the in-memory history and their dedup IDs forgotten so a
     /// redelivery is not silently ignored. Returns how many items were
     /// dropped.
@@ -544,11 +631,15 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
         for item in unvalidated.drain(..) {
             if matches!(
                 item.message,
-                InfinityMessage::ToolResult { .. } | InfinityMessage::SubscriptionEvent { .. }
+                InfinityMessage::ToolResult { .. }
+                    | InfinityMessage::SubscriptionEvent { .. }
+                    | InfinityMessage::Interrupt
             ) {
                 kept.push(item);
             } else {
-                processed.remove(&item.message_id);
+                if let Some(id) = &item.dedup_id {
+                    processed.remove(id);
+                }
                 dropped += 1;
             }
         }
@@ -616,6 +707,7 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
         };
         let InfinityMessage::Assistant {
             content: AssistantContent::Text(existing),
+            ..
         } = &mut last.message
         else {
             return false;
@@ -638,34 +730,26 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
         if pending_items.is_empty() {
             return Ok(());
         }
-        let msgs: Vec<(InfinityMessage, String)> = pending_items
+        let msgs: Vec<(InfinityMessage, Option<String>)> = pending_items
             .iter()
-            .map(|item| (item.message.clone(), item.message_id.clone()))
+            .map(|item| (item.message.clone(), item.dedup_id.clone()))
             .collect();
-        self.conversation_store
+        // The dedup ids travel with the messages: the store answers later
+        // `is_message_processed` lookups from them, so there is no second
+        // write that could be lost separately.
+        if let Err(e) = self
+            .conversation_store
             .append_messages(&self.thread_id, msgs)
             .await
-            .map_err(|e| Box::new(e) as BoxError)?;
-        // Only inputs that are not naturally idempotent need durable dedup
-        // IDs: user text and subscription events (a redelivered subscription
-        // event would mint a fresh invocation and be appended again). Tool
-        // results are deduplicated against the history tail itself, and
-        // assistant/tool-call items only exist downstream of a deduped input.
-        let msg_ids: Vec<String> = pending_items
-            .iter()
-            .filter(|i| {
-                matches!(
-                    i.message,
-                    InfinityMessage::User { .. } | InfinityMessage::SubscriptionEvent { .. }
-                )
-            })
-            .map(|i| i.message_id.clone())
-            .collect();
-        if !msg_ids.is_empty() {
-            let _ = self
-                .state_store
-                .add_processed_message_ids(&self.thread_id, msg_ids)
-                .await;
+        {
+            // Requeue the batch ahead of anything committed since, so the
+            // next sync retries it in order instead of persisting later
+            // entries after a gap. The retry is safe because
+            // `append_messages` is all-or-nothing.
+            let mut pending = self.pending_items.borrow_mut();
+            let newer = std::mem::replace(&mut *pending, pending_items);
+            pending.extend(newer);
+            return Err(Box::new(e));
         }
         Ok(())
     }
@@ -685,10 +769,8 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
     /// `false`, image tool-result content is replaced with a text placeholder
     /// so the history can be sent to models without image support.
     pub fn get_history(&self, supports_image_input: bool) -> Vec<Message> {
-        self.history
-            .borrow()
-            .iter()
-            .flat_map(|m| m.clone().into_messages())
+        crate::message::render_history(self.history.borrow().iter())
+            .into_iter()
             .map(|mut msg| {
                 if !supports_image_input {
                     strip_image_tool_results(&mut msg);
@@ -696,6 +778,80 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
                 msg
             })
             .collect()
+    }
+
+    /// Make sure the view has a frozen top-level system prompt, recording
+    /// `configured` if it has none. Must run before a step folds its inputs
+    /// into history ([`Thread::step_no_defer`](crate::system::Thread::step_no_defer)
+    /// does), so that the record is a plain known-safe append: persisted no
+    /// later than any output generated under it.
+    ///
+    /// A view without a prompt is either a new root thread (empty history;
+    /// children inherit the record through their view, fresh-context
+    /// children are seeded with one at spawn) or a view headed by a
+    /// compaction recorded without a prompt snapshot. The latter is not
+    /// recorded into — its tail may end on a tool call awaiting its result,
+    /// which must stay `history.last()` — and just runs under `configured`.
+    pub fn ensure_system_prompt(&self, configured: String) {
+        if self.system_prompt.borrow().is_some() {
+            return;
+        }
+        if self.history.borrow().is_empty() {
+            self.append_known_safe(
+                InfinityMessage::SystemPrompt {
+                    text: configured.clone(),
+                },
+                None,
+            );
+        } else {
+            tracing::warn!(
+                "thread {} has no recorded system prompt (compaction without a prompt \
+                 snapshot); using the configured prompt without recording it",
+                self.thread_id
+            );
+        }
+        *self.system_prompt.borrow_mut() = Some(configured);
+    }
+
+    /// The view's frozen top-level system prompt.
+    pub fn system_prompt(&self) -> String {
+        self.system_prompt
+            .borrow()
+            .clone()
+            .expect("bug: ensure_system_prompt must run before the system prompt is used")
+    }
+
+    /// The [`crate::message::ContextWatermark`] of the current view.
+    pub fn context_watermark(&self) -> crate::message::ContextWatermark {
+        self.context_watermark.borrow().clone()
+    }
+
+    /// Build the chat history actually sent to the model: the thread info
+    /// message, then the rendered history without reasoning generated under a
+    /// different watermark (see [`crate::message::retain_bound_reasoning`]).
+    /// Also returns that watermark: reasoning the request produces must be
+    /// recorded with it (see [`Self::handle_completion`]), even if the view
+    /// were to change while the response streams.
+    pub fn model_history(
+        &self,
+        supports_image_input: bool,
+    ) -> (Vec<Message>, crate::message::ContextWatermark) {
+        let watermark = self.context_watermark.borrow();
+        let history = self.history.borrow();
+        let rendered = crate::message::render_history(crate::message::retain_bound_reasoning(
+            history.iter(),
+            &watermark,
+        ));
+        let messages = std::iter::once(crate::message::thread_info_message(&self.root_thread_id))
+            .chain(rendered)
+            .map(|mut msg| {
+                if !supports_image_input {
+                    strip_image_tool_results(&mut msg);
+                }
+                msg
+            })
+            .collect();
+        (messages, watermark.clone())
     }
 
     /// Returns the full thread stack: `[root, ..ancestors, current_thread]`.
@@ -710,45 +866,78 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
         &self.conversation_store
     }
 
-    /// Apply the latest compaction summary: reload from store, truncate
-    /// in-memory history up to the compaction point, and prepend the summary.
-    pub async fn apply_compaction(&self) -> Result<bool, BoxError> {
-        if let Ok(Some((summary, up_to_order))) = self
-            .conversation_store
-            .load_latest_compaction_summary_up_to(&self.thread_id, None)
-            .await
+    /// Compact this thread: record `summary` as covering its first
+    /// `up_to_order` rows, together with the system prompt the thread runs
+    /// under (so a view loaded from that cutoff needs no earlier rows to know
+    /// its prompt), then apply it to the in-memory view. This thread is the
+    /// only writer of its compactions, and the summary and prompt are one
+    /// write, so there is no state where a compaction is in effect without
+    /// its prompt.
+    pub async fn compact(&self, summary: &str, up_to_order: i64) -> Result<bool, BoxError> {
+        // A cutoff at or before the compaction already applied is stale (a
+        // compaction thread outlived by a newer one) or a redelivery;
+        // applying it would put its older summary in front of the newer one.
+        // Rejected before writing, so recorded compactions only advance.
+        if let Some(applied) = *self.compacted_up_to.borrow()
+            && up_to_order <= applied
         {
-            // Compute the relative split position in the in-memory history.
-            // If a previous compaction already replaced indices 0..prev with a
-            // single summary message, the in-memory index 0 corresponds to
-            // absolute index (prev - 1) in the store (the -1 accounts for the
-            // summary message itself occupying slot 0).
-            let offset = self
-                .compacted_up_to
-                .borrow()
-                .map_or(0, |prev| prev as usize - 1);
-            // Add ancestor_prefix_len because those messages occupy the beginning
-            // of the in-memory history but are not counted by up_to_order (which
-            // is relative to this thread's own store).
-            let up_to =
-                (up_to_order as usize).saturating_sub(offset) + self.ancestor_prefix_len.get();
-            let mut history = self.history.borrow_mut();
-            if up_to <= history.len() {
-                let remaining = history.split_off(up_to);
-                *history = vec![InfinityMessage::Assistant {
-                    content: AssistantContent::text(format!(
-                        "[Compacted conversation summary]\n{}",
-                        summary
-                    )),
-                }];
-                history.extend(remaining);
-                *self.compacted_up_to.borrow_mut() = Some(up_to_order);
-                // After compaction, ancestors are consumed into the summary.
-                self.ancestor_prefix_len.set(0);
-                return Ok(true);
-            }
+            tracing::info!(
+                "thread {}: ignoring compaction up to {up_to_order}, already compacted up to {applied}",
+                self.thread_id
+            );
+            return Ok(false);
         }
-        Ok(false)
+
+        // Where the cutoff falls in the in-memory history. If a previous
+        // compaction already replaced indices 0..prev with a single summary
+        // message, in-memory index 0 corresponds to absolute index (prev - 1)
+        // in the store (the -1 accounts for the summary message itself
+        // occupying slot 0). Ancestor messages occupy the beginning of the
+        // in-memory history but are not counted by `up_to_order` (which is
+        // relative to this thread's own store).
+        let offset = self
+            .compacted_up_to
+            .borrow()
+            .map_or(0, |prev| prev as usize - 1);
+        let up_to = (up_to_order as usize - offset) + self.ancestor_prefix_len.get();
+        // The cutoff is the compaction thread's spawn point, which never
+        // extends past persisted rows (see `safe_spawn_point`), and those
+        // only grow.
+        assert!(
+            up_to <= self.history.borrow().len(),
+            "bug: compaction cutoff {up_to_order} is past the end of thread {}'s history",
+            self.thread_id
+        );
+
+        // The prompt snapshot is only for loading a view from this cutoff:
+        // compaction does not change the prompt this thread runs under.
+        let system_prompt = self.system_prompt.borrow().clone();
+        self.conversation_store
+            .save_compaction_summary(
+                &self.thread_id,
+                summary,
+                up_to_order,
+                system_prompt.as_deref(),
+            )
+            .await
+            .map_err(|e| Box::new(e) as BoxError)?;
+
+        // Apply it to the in-memory view exactly as loading the view from
+        // the store would.
+        let mut history = self.history.borrow_mut();
+        let remaining = history.split_off(up_to);
+        *history = vec![InfinityMessage::assistant_text(format!(
+            "[Compacted conversation summary]\n{summary}"
+        ))];
+        history.extend(remaining);
+        *self.compacted_up_to.borrow_mut() = Some(up_to_order);
+        *self.context_watermark.borrow_mut() = crate::message::ContextWatermark::Compacted {
+            thread_id: self.thread_id.clone(),
+            up_to: up_to_order,
+        };
+        // After compaction, ancestors are consumed into the summary.
+        self.ancestor_prefix_len.set(0);
+        Ok(true)
     }
 
     /// Drain and return tool call IDs that were interrupted by new user messages.
@@ -887,7 +1076,7 @@ impl<C: ConversationStore, S: StateStore> HistoryManager<C, S> {
 // ═══════════════════════════════════════════════════════════════════════
 
 pub async fn prepare_input<C, S, M>(
-    input_msg: InputMessage,
+    mut input_msg: InputMessage,
     message_id: String,
     current_history: &HistoryManager<C, S>,
     conversation_store: &C,
@@ -911,15 +1100,81 @@ where
         return Ok(PrepareResult::Handled);
     }
 
-    // Handle compaction complete: apply compaction to in-memory history, no LLM needed
-    if input_msg
-        .synthetic
-        .as_ref()
-        .is_some_and(SyntheticKind::is_compaction_complete)
+    // A child's close report carries its raw final report; interpret it.
+    if let Some(SyntheticKind::Tagged(TaggedSyntheticKind::ThreadReport {
+        tool_call_id,
+        child_thread_id,
+        closed: true,
+    })) = &input_msg.synthetic
     {
-        tracing::info!("Applying compaction to thread {}", input_msg.group_id);
-        current_history.apply_compaction().await?;
-        return Ok(PrepareResult::CompactionApplied);
+        let report = match &input_msg.content {
+            InputMessageContent::User(UserContent::ToolResult(result)) => result
+                .content
+                .iter()
+                .filter_map(|c| match c {
+                    ToolResultContent::Text(t) => Some(t.text.as_str()),
+                    ToolResultContent::Image(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        let store_err = |e| Box::new(e) as BoxError;
+
+        // A compaction thread's report is the summary of this thread's
+        // history up to the point it was spawned at.
+        if conversation_store
+            .is_compaction_thread(child_thread_id)
+            .await
+            .map_err(store_err)?
+        {
+            let Some(up_to_order) = conversation_store
+                .get_thread_spawn_order(child_thread_id)
+                .await
+                .map_err(store_err)?
+            else {
+                return Err(
+                    format!("bug: compaction thread {child_thread_id} has no spawn order").into(),
+                );
+            };
+            if report.trim().is_empty() {
+                tracing::warn!(
+                    "Compaction thread {child_thread_id} closed without a summary; not compacting"
+                );
+                return Ok(PrepareResult::Handled);
+            }
+            tracing::info!(
+                "Compacting thread {} up to order {up_to_order}",
+                input_msg.group_id
+            );
+            current_history.compact(&report, up_to_order).await?;
+            return Ok(PrepareResult::CompactionApplied);
+        }
+
+        // Otherwise word it for this thread's history.
+        let text = if conversation_store
+            .is_subscription_event_thread(child_thread_id)
+            .await
+            .map_err(store_err)?
+        {
+            if report.is_empty() {
+                return Ok(PrepareResult::Handled);
+            }
+            format!(
+                "An event from your subscription {tool_call_id} was processed by a child thread {child_thread_id}. The subscription remains active. Report from the child:\n{report}"
+            )
+        } else if report.is_empty() {
+            format!("Child thread with ID {child_thread_id} has shut down")
+        } else {
+            format!(
+                "Child thread with ID {child_thread_id} has shut down. Report from child thread: {report}"
+            )
+        };
+        if let InputMessageContent::User(UserContent::ToolResult(result)) = &mut input_msg.content {
+            result.content = vec![ToolResultContent::Text(
+                infinity_provider_protocol::message::Text { text },
+            )];
+        }
     }
 
     // Handle compaction trigger: spawn a compaction child thread
@@ -931,7 +1186,7 @@ where
         let spawn_call_id = ToolCallId::from(uuid::Uuid::new_v4().to_string());
 
         // Compute a safe compaction point: exclude trailing unanswered tool calls
-        // from the compaction range so they aren't lost when apply_compaction runs.
+        // from the compaction range so they aren't lost when the compaction is applied.
         let safe_point = current_history.safe_spawn_point();
 
         let sub_thread_id = conversation_store
@@ -970,13 +1225,7 @@ where
             display_as: None,
         };
         conversation_store
-            .append_messages(
-                &sub_thread_id,
-                vec![(
-                    spawn_tool_call,
-                    format!("{}-compaction-call", spawn_call_id),
-                )],
-            )
+            .append_messages(&sub_thread_id, vec![(spawn_tool_call, None)])
             .await
             .map_err(|e| Box::new(e) as BoxError)?;
 
@@ -1036,6 +1285,19 @@ where
             default: choice.default,
             response_url: choice.response_url.clone(),
         });
+    }
+
+    // Interrupt marker: like any non-result entry, folding it settles a
+    // trailing unanswered tool call.
+    if input_msg
+        .synthetic
+        .as_ref()
+        .is_some_and(SyntheticKind::is_interrupt)
+    {
+        current_history
+            .handle_input(InfinityMessage::Interrupt, message_id)
+            .await?;
+        return Ok(PrepareResult::Handled);
     }
 
     let is_subscription = input_msg.subscription;
@@ -1166,7 +1428,7 @@ where
             // No need to prepend an "interrupted" result for trailing tool calls
             // because the safe_spawn_point already excludes them from the child's
             // inherited history.
-            let mut child_messages: Vec<(InfinityMessage, String)> = Vec::new();
+            let mut child_messages: Vec<(InfinityMessage, Option<String>)> = Vec::new();
 
             // Write event + spawn tool calls directly to child's store
             let event_tool_call = InfinityMessage::ToolCall {
@@ -1204,8 +1466,16 @@ where
                     content: vec![ToolResultContent::Text(
                         infinity_provider_protocol::message::Text {
                             text: format!(
-                                "You are now INSIDE the thread for processing the single event above. Your thread ID is {}, the parent which is still subscribing is {}. Process the single subscription event above, report to the parent if appropriate, then close the thread after processing this event. Your outputs are NOT VISIBLE to the user, if you want to show them something, send a report to your parent.",
-                                sub_thread_id, input_msg.group_id
+                                "You are now INSIDE the thread for processing the single event above. Your thread ID is {} and your thread stack is [{}], the parent which is still subscribing is {}. Process the single subscription event above, report to the parent if appropriate, then close the thread after processing this event. Your outputs are NOT VISIBLE to the user, if you want to show them something, send a report to your parent.",
+                                sub_thread_id,
+                                current_history
+                                    .get_thread_stack()
+                                    .iter()
+                                    .chain(std::iter::once(&sub_thread_id))
+                                    .map(|t| format!("\"{t}\""))
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                input_msg.group_id
                             ),
                         },
                     )],
@@ -1213,9 +1483,9 @@ where
                 display_segments: None,
             };
             child_messages.extend(vec![
-                (spawn_tool_call, format!("{}-spawn-call", spawn_call_id)),
-                (spawn_tool_result, format!("{}-spawn-result", spawn_call_id)),
-                (event_tool_call, format!("{}-event-call", event_call_id)),
+                (spawn_tool_call, None),
+                (spawn_tool_result, None),
+                (event_tool_call, None),
             ]);
             conversation_store
                 .append_messages(&sub_thread_id, child_messages)
@@ -1282,7 +1552,9 @@ where
         }
     };
 
-    let is_new = current_history.handle_content(infinity_msg, message_id.clone())?;
+    let is_new = current_history
+        .handle_input(infinity_msg, message_id.clone())
+        .await?;
 
     if !is_new {
         tracing::info!("Message was duplicate or ignored, skipping agent processing");
@@ -1364,9 +1636,8 @@ where
             ),
         })
     } else if let InputMessageContent::User(UserContent::Text(ref text)) = input_msg.content {
-        let display_text = text.text.strip_prefix("<interrupt>").unwrap_or(&text.text);
         Some(AgentEvent::UserInput {
-            text: display_text.to_owned(),
+            text: text.text.clone(),
         })
     } else {
         None
@@ -1390,15 +1661,6 @@ pub const IMAGE_OMITTED_PLACEHOLDER: &str =
 pub const TOOL_RESULT_TOO_LARGE_PLACEHOLDER: &str =
     "[tool result omitted: it was too large for the model's remaining context window]";
 
-/// Text used to settle a tool call as interrupted. Injected when a user
-/// message arrives while the call is unanswered, and also substituted for a
-/// pending tool result during overflow recovery when user input had to be
-/// dropped: the next thing the model sees is a fresh user message, and
-/// "interrupted by user" describes that situation accurately, whereas a
-/// "too large" placeholder could mislead the model into re-running the
-/// tool.
-pub const TOOL_CALL_INTERRUPTED_TEXT: &str = "Tool call interrupted by user";
-
 /// Maximum number of retries for one completion round (transient and
 /// throttled provider errors).
 const MAX_COMPLETION_RETRIES: u32 = 10;
@@ -1410,6 +1672,7 @@ const TRANSIENT_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// How [`run_completion`] recovered from a provider-declared context
 /// overflow (see [`ErrorClass::ContextOverflow`]).
+#[derive(Debug, PartialEq, Eq)]
 enum OverflowRecovery {
     /// The not-known-safe queue was exactly one replaceable item (tool
     /// result / subscription event) — the culprit is unambiguous, so it was
@@ -1473,6 +1736,19 @@ fn strip_image_tool_results(msg: &mut Message) {
     }
 }
 
+/// The system prompt configured for a thread whose config contributes
+/// `extra_system_prompt`. This is what a thread tree's prompt is frozen to
+/// when first recorded (see [`HistoryManager::ensure_system_prompt`]); it
+/// must not vary between threads of one tree, so it carries no thread IDs
+/// (see [`crate::message::thread_info_message`]).
+pub fn configured_system_prompt(extra_system_prompt: Option<&str>) -> String {
+    let base = include_str!("default_prompt.md");
+    match extra_system_prompt {
+        Some(extra) => format!("{base}\n\n{extra}"),
+        None => base.to_owned(),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "completion orchestration requires many parameters"
@@ -1489,9 +1765,6 @@ pub fn run_completion<'a: 'b, 'b, P, C, S, M>(
     tools: &'a [ToolDefinition],
     tool_registry: &'a HashMap<String, &'a dyn Tool<M>>,
     tool_context: &'a ToolContext<M>,
-    group_id: &'a ThreadId,
-    message_id: &'a str,
-    extra_system_prompt: Option<&'a str>,
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> impl futures_util::Stream<Item = Result<CompletionEvent, BoxError>> + 'b
 where
@@ -1502,18 +1775,9 @@ where
 {
     async_stream::try_stream! {
         let mut cancel_rx = cancel_rx;
-        let mut completion_counter: usize = 0;
         let mut is_thinking = false;
         let mut retry_count = 0;
 
-        let preamble = {
-            let base = include_str!("default_prompt.md");
-            let thread_info = format!("\n\nYour current thread ID is `{}`. The root thread ID is `{}`.", history.thread_id, history.root_thread_id);
-            match extra_system_prompt {
-                Some(extra) => format!("{}{}\n\n{}", base, thread_info, extra),
-                None => format!("{}{}", base, thread_info),
-            }
-        };
 
         'outer: loop {
             // The turn buffer should be flushed or discarded at the end of each turn.
@@ -1522,10 +1786,15 @@ where
                 "bug: entered completion loop with un-flushed turn buffer"
             );
 
+            // Frozen for the thread tree (see `ensure_system_prompt`): child
+            // threads and later requests replay context, including reasoning
+            // signatures, bound to it.
+            let preamble = history.system_prompt();
+            let (chat_history, request_watermark) = history.model_history(supports_image_input);
             let stream_result = provider
                 .invoke_model(model_id, CompletionRequest {
                     preamble: Some(preamble.clone()),
-                    chat_history: history.get_history(supports_image_input),
+                    chat_history,
                     tools: tools.to_vec(),
                     max_tokens: None,
                     additional_params: None,
@@ -1735,13 +2004,25 @@ where
                     }
                 };
 
-                // Skip incomplete reasoning chunks
+                // Skip reasoning blocks that cannot be replayed to the
+                // provider (only unsigned text or summaries). Signed text,
+                // encrypted (e.g. OpenAI-style models) and redacted (Anthropic
+                // `redacted_thinking`) payloads are kept so the model keeps
+                // its chain of thought on the next request.
                 if let StreamChunk::Reasoning(ref r) = chunk
-                    && r.first_signature().is_none() { continue; }
+                    && !r.is_replayable() { continue; }
 
-                let completion_id = format!("{}-{}-completion-{}", group_id, message_id, completion_counter);
-                completion_counter += 1;
-
+                // Note on ordering: a reasoning block is only kept if it is
+                // streamed *before* the turn's first tool call — anything
+                // after it is dropped below. Providers whose upstream sends
+                // reasoning after the tool-use events must hold back the tool
+                // call until the end of the stream so the reasoning precedes
+                // it. Keeping post-tool-call reasoning here is not done: the
+                // tool call is flushed and (for sync tools) executed as soon
+                // as it arrives, so later reasoning could only be committed
+                // after the call and would break the tool-result match
+                // described below.
+                //
                 // After the turn's first tool call, the model may keep
                 // streaming: Bedrock emits *concurrent* tool calls in one
                 // assistant message (each closed content block yields
@@ -1769,7 +2050,7 @@ where
                     } else {
                         None
                     };
-                    history.handle_completion(&chunk, completion_id, tool_display_as.clone());
+                    history.handle_completion(&chunk, tool_display_as.clone(), &request_watermark);
                     match chunk {
                         StreamChunk::Text(text) => {
                             if is_thinking {
@@ -1806,7 +2087,7 @@ where
                                     },
                                     display_segments: None,
                                 };
-                                history.handle_content(tool_result, format!("{}-unknown-tool", call.id))?;
+                                history.handle_content(tool_result)?;
                                 should_loop_back = true;
                                 continue;
                             } else if !tool_names.contains(call.function.name.as_str()) {
@@ -1822,7 +2103,7 @@ where
                                     },
                                     display_segments: None,
                                 };
-                                history.handle_content(tool_result, format!("{}-unknown-tool", call.id))?;
+                                history.handle_content(tool_result)?;
                                 should_loop_back = true;
                                 continue;
                             }
@@ -1859,15 +2140,10 @@ where
                                 };
                                 yield CompletionEvent::SyncToolResult(res.clone());
 
-                                let sync_id = format!("{}-sync-result-{}", call.id, completion_counter);
-                                completion_counter += 1;
-                                history.handle_content(
-                                    InfinityMessage::ToolResult {
-                                        result: res,
-                                        display_segments: None,
-                                    },
-                                    sync_id,
-                                )?;
+                                history.handle_content(InfinityMessage::ToolResult {
+                                    result: res,
+                                    display_segments: None,
+                                })?;
                                 should_loop_back = true;
                             } else {
                                 yield CompletionEvent::Action(CompletionAction::ExecuteToolCall {
@@ -2007,7 +2283,8 @@ where
 mod tests {
     use super::*;
     use crate::message::{
-        InputMessage, InputMessageContent, OAuthRequired, SyntheticKind, TaggedSyntheticKind,
+        ContextWatermark, InputMessage, InputMessageContent, OAuthRequired, SyntheticKind,
+        TaggedSyntheticKind,
     };
     use crate::stores::{InMemoryConversationStore, InMemoryStateStore};
     use crate::traits::{ConversationStore, InputSender};
@@ -2052,6 +2329,9 @@ mod tests {
             .into_iter()
             .map(InfinityMessage::from_message)
             .collect();
+        // As if a step had ensured it (without a record, to keep the store
+        // and history exactly as the test set them up).
+        *hm.system_prompt.borrow_mut() = Some("test system prompt".to_owned());
         hm
     }
 
@@ -2131,9 +2411,9 @@ mod tests {
 
         let text_chunk = |s: &str| StreamChunk::Text(s.to_owned());
 
-        hm.handle_completion(&text_chunk("Hello"), "c-1".to_owned(), None);
-        hm.handle_completion(&text_chunk(", "), "c-2".to_owned(), None);
-        hm.handle_completion(&text_chunk("world"), "c-3".to_owned(), None);
+        hm.handle_completion(&text_chunk("Hello"), None, &ContextWatermark::Uncompacted);
+        hm.handle_completion(&text_chunk(", "), None, &ContextWatermark::Uncompacted);
+        hm.handle_completion(&text_chunk("world"), None, &ContextWatermark::Uncompacted);
 
         // While streaming, the chunks accumulate in the buffer (not yet
         // committed) and coalesce into a single entry.
@@ -2162,10 +2442,10 @@ mod tests {
             },
         });
 
-        hm.handle_completion(&text_chunk("before"), "c-1".to_owned(), None);
+        hm.handle_completion(&text_chunk("before"), None, &ContextWatermark::Uncompacted);
         // A non-text item in between breaks the run of text chunks.
-        hm.handle_completion(&tool_call, "c-2".to_owned(), None);
-        hm.handle_completion(&text_chunk("after"), "c-3".to_owned(), None);
+        hm.handle_completion(&tool_call, None, &ContextWatermark::Uncompacted);
+        hm.handle_completion(&text_chunk("after"), None, &ContextWatermark::Uncompacted);
 
         // The tool call between the two text chunks should prevent them from
         // being coalesced, leaving three distinct buffered items which commit
@@ -2193,8 +2473,8 @@ mod tests {
             ),
         );
         let text = StreamChunk::Text("partial answer".to_owned());
-        hm.handle_completion(&reasoning, "c-1".to_owned(), None);
-        hm.handle_completion(&text, "c-2".to_owned(), None);
+        hm.handle_completion(&reasoning, None, &ContextWatermark::Uncompacted);
+        hm.handle_completion(&text, None, &ContextWatermark::Uncompacted);
 
         // Mid-turn: committed history still ends on the user message; the
         // streamed content lives only in the buffer, so nothing is persisted or
@@ -2213,6 +2493,185 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn system_prompt_is_frozen_once_recorded() {
+        let store = InMemoryConversationStore::new();
+        let load = || async {
+            HistoryManager::new_with_history(
+                store.clone(),
+                InMemoryStateStore::new(),
+                "thread-1".into(),
+            )
+            .await
+            .expect("load history manager")
+        };
+        let records = |hm: &HistoryManager<_, _>| {
+            hm.history
+                .borrow()
+                .iter()
+                .filter(|m| matches!(m, InfinityMessage::SystemPrompt { .. }))
+                .count()
+        };
+
+        // A new root records the configured prompt, as a plain append before
+        // its first input; a later configuration change does not affect it.
+        let hm = load().await;
+        hm.ensure_system_prompt("prompt v1".to_owned());
+        hm.ensure_system_prompt("prompt v2".to_owned());
+        assert_eq!(hm.system_prompt(), "prompt v1");
+        assert_eq!(records(&hm), 1);
+        hm.handle_input(
+            InfinityMessage::User {
+                content: UserContent::text("hi"),
+            },
+            "m1".to_owned(),
+        )
+        .await
+        .expect("handle input");
+        // The record is not rendered to the model.
+        assert_eq!(
+            hm.model_history(true).0.len(),
+            2,
+            "thread info + user message"
+        );
+        hm.mark_inputs_model_validated();
+        hm.sync().await.expect("sync");
+
+        // Persisted, so a reloaded thread (or a child inheriting this
+        // history) keeps it.
+        let reloaded = load().await;
+        reloaded.ensure_system_prompt("prompt v2".to_owned());
+        assert_eq!(reloaded.system_prompt(), "prompt v1");
+
+        // Compacting past the record keeps the prompt, and the compaction
+        // snapshots it: a view loaded from that cutoff (no record left in
+        // it) still runs under the recorded prompt, without recording again.
+        assert!(reloaded.compact("summary", 2).await.expect("compact"));
+        assert_eq!(reloaded.system_prompt(), "prompt v1");
+        let after_compaction = load().await;
+        assert_eq!(
+            records(&after_compaction),
+            0,
+            "the record was compacted away"
+        );
+        after_compaction.ensure_system_prompt("prompt v2".to_owned());
+        assert_eq!(after_compaction.system_prompt(), "prompt v1");
+        assert_eq!(records(&after_compaction), 0);
+    }
+
+    /// A compaction whose cutoff is at or before the one already applied
+    /// (a stale compaction thread finishing late, or a redelivered report)
+    /// is ignored: applying it would put an older summary in front of the
+    /// newer one and record it as the latest compaction.
+    #[tokio::test]
+    async fn stale_compaction_is_ignored() {
+        let store = InMemoryConversationStore::new();
+        let hm = make_history(&store, vec![]).await;
+        for i in 0..4 {
+            hm.handle_input(
+                InfinityMessage::User {
+                    content: UserContent::text(format!("msg {i}")),
+                },
+                format!("m{i}"),
+            )
+            .await
+            .expect("handle input");
+        }
+        hm.mark_inputs_model_validated();
+        hm.sync().await.expect("sync");
+
+        assert!(hm.compact("newer summary", 3).await.expect("compact"));
+        assert!(!hm.compact("older summary", 2).await.expect("compact stale"));
+        assert!(
+            !hm.compact("newer summary", 3)
+                .await
+                .expect("compact duplicate")
+        );
+
+        let head = format!("{:?}", hm.history.borrow().first());
+        assert!(head.contains("newer summary"), "{head}");
+        assert!(
+            !format!("{:?}", hm.history.borrow()).contains("older summary"),
+            "the stale summary must not be applied"
+        );
+        let latest = store
+            .load_latest_compaction_summary_up_to(ThreadId::from_ref("thread-1"), None)
+            .await
+            .expect("load")
+            .expect("a compaction");
+        assert_eq!(
+            (latest.summary.as_str(), latest.up_to_order),
+            ("newer summary", 3)
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_is_dropped_from_model_history_after_compaction() {
+        let store = InMemoryConversationStore::new();
+        let hm = make_history(
+            &store,
+            vec![Message::User {
+                content: vec![UserContent::text("do the thing")],
+            }],
+        )
+        .await;
+        let reasoning = |sig: &str| {
+            StreamChunk::Reasoning(
+                infinity_provider_protocol::message::Reasoning::new_with_signature(
+                    "thinking",
+                    Some(sig.to_owned()),
+                ),
+            )
+        };
+        let replayed = |hm: &HistoryManager<_, _>| -> Vec<String> {
+            hm.model_history(true)
+                .0
+                .iter()
+                .filter_map(|m| match m {
+                    Message::Assistant { content } => match content.first() {
+                        Some(AssistantContent::Reasoning(r)) => {
+                            r.first_signature().map(str::to_owned)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+        let commit = |hm: &HistoryManager<_, _>| {
+            hm.mark_inputs_model_validated();
+            hm.flush_turn();
+        };
+
+        // A completed round: replayed under the same view, after the thread
+        // info message.
+        let (messages, watermark) = hm.model_history(true);
+        assert!(matches!(
+            &messages[0],
+            Message::User { content } if matches!(&content[0], UserContent::Text(t) if t.text.contains("[Thread info]"))
+        ));
+        hm.handle_completion(&reasoning("before"), None, &watermark);
+        commit(&hm);
+        assert_eq!(replayed(&hm), ["before"]);
+
+        // A request is built, then compaction is applied while its response
+        // streams. The reasoning it produces is bound to the *old* prefix,
+        // so it must be recorded under the request's watermark and dropped
+        // along with the earlier reasoning.
+        let (_, in_flight) = hm.model_history(true);
+        hm.sync().await.expect("sync");
+        assert!(hm.compact("summary", 1).await.expect("compact"));
+        hm.handle_completion(&reasoning("during"), None, &in_flight);
+        commit(&hm);
+        assert!(replayed(&hm).is_empty(), "got {:?}", replayed(&hm));
+
+        // Reasoning from requests built after compaction is replayed again.
+        let (_, after) = hm.model_history(true);
+        hm.handle_completion(&reasoning("after"), None, &after);
+        commit(&hm);
+        assert_eq!(replayed(&hm), ["after"]);
+    }
+
+    #[tokio::test]
     async fn discard_turn_drops_buffer_leaving_history_clean() {
         let store = InMemoryConversationStore::new();
         let hm = make_history(
@@ -2224,7 +2683,7 @@ mod tests {
         .await;
 
         let text = StreamChunk::Text("partial answer".to_owned());
-        hm.handle_completion(&text, "c-1".to_owned(), None);
+        hm.handle_completion(&text, None, &ContextWatermark::Uncompacted);
         assert_eq!(hm.turn_buffer.borrow().len(), 1);
 
         hm.discard_turn();
@@ -2259,8 +2718,8 @@ mod tests {
                 Some("sig".to_owned()),
             ),
         );
-        hm.handle_completion(&text, "c-1".to_owned(), None);
-        hm.handle_completion(&reasoning, "c-2".to_owned(), None);
+        hm.handle_completion(&text, None, &ContextWatermark::Uncompacted);
+        hm.handle_completion(&reasoning, None, &ContextWatermark::Uncompacted);
         assert_eq!(hm.turn_buffer.borrow().len(), 2);
 
         hm.flush_turn_trimming_reasoning();
@@ -2275,6 +2734,7 @@ mod tests {
             history.last(),
             Some(InfinityMessage::Assistant {
                 content: AssistantContent::Text(t),
+                ..
             }) if t.text == "here is the answer"
         ));
     }
@@ -2302,9 +2762,9 @@ mod tests {
             )
         };
         let empty_text = StreamChunk::Text("  ".to_owned());
-        hm.handle_completion(&reasoning("first"), "c-1".to_owned(), None);
-        hm.handle_completion(&empty_text, "c-2".to_owned(), None);
-        hm.handle_completion(&reasoning("second"), "c-3".to_owned(), None);
+        hm.handle_completion(&reasoning("first"), None, &ContextWatermark::Uncompacted);
+        hm.handle_completion(&empty_text, None, &ContextWatermark::Uncompacted);
+        hm.handle_completion(&reasoning("second"), None, &ContextWatermark::Uncompacted);
 
         hm.flush_turn_trimming_reasoning();
 
@@ -2329,7 +2789,7 @@ mod tests {
         assert_eq!(hm.current_turn_view().len(), 1);
 
         let text = StreamChunk::Text("streaming...".to_owned());
-        hm.handle_completion(&text, "c-1".to_owned(), None);
+        hm.handle_completion(&text, None, &ContextWatermark::Uncompacted);
 
         // Mid-turn the view includes the buffered partial message even though
         // it is not yet in committed history (for subscriber replay).
@@ -2452,8 +2912,191 @@ mod tests {
         .expect("prepare input");
 
         assert_eq!(result, PrepareResult::Ready);
-        // Should have: original user, tool call, synthetic interrupted result, new user msg
-        insta::assert_json_snapshot!(hm.history.into_inner());
+        // Should have: original user, tool call, interrupt, new user msg
+        // (no synthetic result is stored)...
+        insta::assert_json_snapshot!(hm.history.borrow().clone());
+        // ...but the model still sees the call answered as interrupted.
+        let rendered = hm.get_history(true);
+        assert_eq!(
+            rendered[2..],
+            [
+                Message::User {
+                    content: vec![UserContent::ToolResult(ToolResult {
+                        id: "tc-1".to_owned(),
+                        call_id: None,
+                        content: vec![ToolResultContent::Text(
+                            infinity_provider_protocol::message::Text {
+                                text: TOOL_CALL_INTERRUPTED_TEXT.to_owned(),
+                            }
+                        )],
+                    })],
+                },
+                Message::User {
+                    content: vec![UserContent::text("actually, never mind")],
+                },
+            ]
+        );
+    }
+
+    /// An interrupt marker settles a pending call by itself (no second
+    /// entry), and a late real result for the call is ignored.
+    #[tokio::test]
+    async fn interrupt_marker_settles_pending_tool_call() {
+        let store = InMemoryConversationStore::new();
+        let initial = vec![tool_call_msg("tc-1", "some_tool", serde_json::json!({}))];
+        let hm = make_history(&store, initial).await;
+        for (input, id) in [
+            (InputMessage::interrupt("thread-1"), "msg-1"),
+            (tool_result_input("thread-1", "tc-1", "late", None), "msg-2"),
+        ] {
+            prepare_input(input, id.to_owned(), &hm, &store, &StubSender)
+                .await
+                .expect("prepare input");
+        }
+        assert!(matches!(
+            hm.history.borrow().as_slice(),
+            [InfinityMessage::ToolCall { .. }, InfinityMessage::Interrupt]
+        ));
+        assert_eq!(
+            hm.take_interrupted_tool_calls(),
+            vec![ToolCallId::from("tc-1")]
+        );
+    }
+
+    /// An interruption that settles a pending tool call is committed
+    /// known-safe, so the step's commit barrier persists it before any
+    /// completion runs — while the interrupting input itself stays
+    /// unvalidated and unpersisted.
+    #[tokio::test]
+    async fn interrupt_settling_tool_call_is_known_safe() {
+        let store = InMemoryConversationStore::new();
+        let initial = vec![
+            Message::User {
+                content: vec![UserContent::text("do something")],
+            },
+            tool_call_msg("tc-1", "some_tool", serde_json::json!({})),
+        ];
+        let hm = make_history(&store, initial).await;
+
+        prepare_input(
+            user_text_msg("thread-1", "never mind"),
+            "msg-2".to_owned(),
+            &hm,
+            &store,
+            &StubSender,
+        )
+        .await
+        .expect("prepare input");
+
+        assert!(
+            matches!(
+                hm.pending_items.borrow().as_slice(),
+                [PendingItem {
+                    message: InfinityMessage::Interrupt,
+                    ..
+                }]
+            ),
+            "the marker is the only known-safe item"
+        );
+        assert_eq!(hm.unvalidated_len(), 1, "the user text awaits validation");
+
+        // What the step's commit barrier writes before invoking the model:
+        hm.sync().await.expect("sync");
+        let stored = persisted(&store);
+        assert!(
+            stored.contains("(Interrupt, None)"),
+            "interrupt is durable: {stored}"
+        );
+        assert!(
+            !stored.contains("never mind"),
+            "the interrupting input is not: {stored}"
+        );
+    }
+
+    /// If the interrupting input turns out to be oversized and is dropped on
+    /// context overflow, the interruption is still recorded and the tool
+    /// call stays settled in the retry request.
+    #[tokio::test]
+    async fn oversized_interrupting_input_keeps_the_tool_call_settled() {
+        let store = InMemoryConversationStore::new();
+        let initial = vec![
+            Message::User {
+                content: vec![UserContent::text("do something")],
+            },
+            tool_call_msg("tc-1", "some_tool", serde_json::json!({})),
+        ];
+        let hm = make_history(&store, initial).await;
+        prepare_input(
+            user_text_msg("thread-1", "enormous"),
+            "msg-2".to_owned(),
+            &hm,
+            &store,
+            &StubSender,
+        )
+        .await
+        .expect("prepare input");
+
+        assert_eq!(
+            recover_from_overflow(&hm),
+            OverflowRecovery::DroppedInputs(1)
+        );
+        assert!(matches!(
+            hm.history.borrow().as_slice(),
+            [
+                InfinityMessage::User { .. },
+                InfinityMessage::ToolCall { .. },
+                InfinityMessage::Interrupt
+            ]
+        ));
+        // The model never sees an unanswered tool_use.
+        let rendered = hm.get_history(true);
+        assert_eq!(
+            rendered.last(),
+            Some(&Message::User {
+                content: vec![UserContent::ToolResult(ToolResult {
+                    id: "tc-1".to_owned(),
+                    call_id: None,
+                    content: vec![ToolResultContent::Text(
+                        infinity_provider_protocol::message::Text {
+                            text: TOOL_CALL_INTERRUPTED_TEXT.to_owned(),
+                        }
+                    )],
+                })],
+            })
+        );
+    }
+
+    /// An interrupt marker that does not settle a tool call (user text
+    /// interrupting a streaming completion whose inputs were not yet
+    /// validated) cannot be committed known-safe without breaking the
+    /// safe-after-unvalidated ordering, so it stays unvalidated — but an
+    /// overflow drop still preserves it.
+    #[tokio::test]
+    async fn interrupt_after_unvalidated_input_survives_overflow_drop() {
+        let store = InMemoryConversationStore::new();
+        let hm = make_history(&store, vec![]).await;
+        let user = |text: &str| InfinityMessage::User {
+            content: UserContent::text(text),
+        };
+        // Inputs with dedup ids, exactly as the driver would deliver them.
+        hm.handle_input(user("first"), "a".to_owned())
+            .await
+            .expect("first");
+        hm.handle_input(InfinityMessage::Interrupt, "b-interrupt".to_owned())
+            .await
+            .expect("interrupt");
+        hm.handle_input(user("second, oversized"), "b".to_owned())
+            .await
+            .expect("second");
+        assert_eq!(hm.unvalidated_len(), 3, "nothing was committed known-safe");
+        assert!(hm.pending_items.borrow().is_empty());
+
+        assert_eq!(hm.drop_unvalidated_user_inputs(), 2);
+        assert!(matches!(
+            hm.history.borrow().as_slice(),
+            [InfinityMessage::Interrupt]
+        ));
+        assert_eq!(hm.unvalidated_len(), 1);
     }
 
     #[tokio::test]
@@ -2511,6 +3154,7 @@ mod tests {
             Some(SyntheticKind::Tagged(TaggedSyntheticKind::ThreadReport {
                 tool_call_id: "tc-sub".into(),
                 child_thread_id: "thread-1".into(),
+                closed: false,
             })),
         );
 
@@ -2549,6 +3193,7 @@ mod tests {
             Some(SyntheticKind::Tagged(TaggedSyntheticKind::ThreadReport {
                 tool_call_id: "tc-sub".into(),
                 child_thread_id: "thread-1".into(),
+                closed: false,
             })),
         );
 
@@ -2559,7 +3204,7 @@ mod tests {
         assert_eq!(result, PrepareResult::Ready);
         insta::assert_json_snapshot!(
             hm.history.into_inner(),
-            { "[3].result.id" => "[uuid]", "[3].invocation.id" => "[uuid]" }
+            { "[2].result.id" => "[uuid]", "[2].invocation.id" => "[uuid]" }
         );
     }
 
@@ -2787,7 +3432,76 @@ mod tests {
         assert_eq!(hm.thread_id.as_str(), "thread-1");
         insta::assert_json_snapshot!(
             hm.history.into_inner(),
-            { "[3].result.id" => "[uuid]", "[3].invocation.id" => "[uuid]" }
+            { "[2].result.id" => "[uuid]", "[2].invocation.id" => "[uuid]" }
+        );
+    }
+
+    /// An event that interrupts a pending tool call records no marker: the
+    /// event is the record. Nothing is persisted until the model validates
+    /// it (so a crash here leaves the log ending on the tool call — "in
+    /// flight", not "stopped"), the call is still reported for
+    /// cancellation, and the model sees it answered as interrupted by an
+    /// event.
+    #[tokio::test]
+    async fn event_interruption_is_inferred_not_recorded() {
+        let store = InMemoryConversationStore::new();
+        let initial = vec![
+            Message::User {
+                content: vec![UserContent::text("wait for it")],
+            },
+            tool_call_msg("tc-sleep", "sleep", serde_json::json!({"seconds": 60})),
+        ];
+        let hm = make_history(&store, initial).await;
+
+        let input = tool_result_input(
+            "thread-1",
+            "tc-sleep",
+            "something happened",
+            Some(SyntheticKind::Tagged(
+                TaggedSyntheticKind::SubscriptionEvent {
+                    tool_call_id: "tc-sleep".into(),
+                    associative: true,
+                    r#final: false,
+                },
+            )),
+        );
+        prepare_input(input, "msg-2".to_owned(), &hm, &store, &StubSender)
+            .await
+            .expect("prepare input");
+
+        assert!(matches!(
+            hm.history.borrow().as_slice(),
+            [
+                InfinityMessage::User { .. },
+                InfinityMessage::ToolCall { .. },
+                InfinityMessage::SubscriptionEvent { .. }
+            ]
+        ));
+        assert_eq!(hm.unvalidated_len(), 1, "the event is unvalidated");
+        assert!(hm.pending_items.borrow().is_empty(), "nothing known-safe");
+        assert_eq!(
+            persisted(&store),
+            "[]",
+            "nothing reached the store before validation"
+        );
+        assert_eq!(
+            hm.take_interrupted_tool_calls(),
+            vec![ToolCallId::from("tc-sleep")]
+        );
+        let rendered = hm.get_history(true);
+        assert_eq!(
+            rendered[2],
+            Message::User {
+                content: vec![UserContent::ToolResult(ToolResult {
+                    id: "tc-sleep".to_owned(),
+                    call_id: None,
+                    content: vec![ToolResultContent::Text(
+                        infinity_provider_protocol::message::Text {
+                            text: crate::message::TOOL_CALL_INTERRUPTED_BY_EVENT_TEXT.to_owned(),
+                        }
+                    )],
+                })],
+            }
         );
     }
 
@@ -2809,6 +3523,7 @@ mod tests {
             user_id: None,
             thread_stack: vec!["thread-1".into()],
             safe_spawn_point: None,
+            system_prompt: "test system prompt".to_owned(),
         }
     }
 
@@ -2842,7 +3557,6 @@ mod tests {
 
                 // Spawn the stream consumer
                 let handle = tokio::task::spawn_local(async move {
-                    let thread_id = ThreadId::from("thread-1");
                     let stream = run_completion(
                         &provider,
                         "mock",
@@ -2852,9 +3566,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        &thread_id,
-                        "msg-1",
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -2904,7 +3615,6 @@ mod tests {
                 let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
-                    let thread_id = ThreadId::from("thread-1");
                     let stream = run_completion(
                         &provider,
                         "mock",
@@ -2914,9 +3624,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        &thread_id,
-                        "msg-1",
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -2969,7 +3676,6 @@ mod tests {
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
-                    let thread_id = ThreadId::from("thread-1");
                     let stream = run_completion(
                         &provider,
                         "mock",
@@ -2979,9 +3685,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        &thread_id,
-                        "msg-1",
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3055,7 +3758,6 @@ mod tests {
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
-                    let thread_id = ThreadId::from("thread-1");
                     let stream = run_completion(
                         &provider,
                         "mock",
@@ -3065,9 +3767,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        &thread_id,
-                        "msg-1",
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3173,7 +3872,6 @@ mod tests {
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
-                    let thread_id = ThreadId::from("thread-1");
                     let stream = run_completion(
                         &provider,
                         "mock",
@@ -3183,9 +3881,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        &thread_id,
-                        "msg-1",
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3299,8 +3994,6 @@ mod tests {
                 let (tool_names, tool_defs, tool_registry) = no_tools();
                 let ctx = tool_context();
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-
-                let thread_id_owned = ThreadId::from("thread-1");
                 let handle = tokio::task::spawn_local(async move {
                     let stream = run_completion(
                         &provider,
@@ -3311,9 +4004,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        &thread_id_owned,
-                        "msg-1",
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3350,7 +4040,6 @@ mod tests {
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
-                    let thread_id = ThreadId::from("thread-1");
                     let stream = run_completion(
                         &provider,
                         "mock",
@@ -3360,9 +4049,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        &thread_id,
-                        "msg-1",
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3409,7 +4095,6 @@ mod tests {
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
-                    let thread_id = ThreadId::from("thread-1");
                     let stream = run_completion(
                         &provider,
                         "mock",
@@ -3419,9 +4104,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        &thread_id,
-                        "msg-1",
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3513,7 +4195,6 @@ mod tests {
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
-                    let thread_id = ThreadId::from("thread-1");
                     let stream = run_completion(
                         &provider,
                         "mock",
@@ -3523,9 +4204,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        &thread_id,
-                        "msg-1",
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3616,7 +4294,6 @@ mod tests {
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
-                    let thread_id = ThreadId::from("thread-1");
                     let stream = run_completion(
                         &provider,
                         "mock",
@@ -3626,9 +4303,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        &thread_id,
-                        "msg-1",
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3744,7 +4418,6 @@ mod tests {
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
-                    let thread_id = ThreadId::from("thread-1");
                     let stream = run_completion(
                         &provider,
                         "mock",
@@ -3754,9 +4427,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        &thread_id,
-                        "msg-1",
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3810,7 +4480,6 @@ mod tests {
                 let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
-                    let thread_id = ThreadId::from("thread-1");
                     let stream = run_completion(
                         &provider,
                         "mock",
@@ -3820,9 +4489,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        &thread_id,
-                        "msg-1",
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3884,7 +4550,6 @@ mod tests {
                 let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let hm_task = hm.clone();
-                let thread_id_owned = ThreadId::from("thread-1");
                 let handle = tokio::task::spawn_local(async move {
                     let stream = run_completion(
                         &provider,
@@ -3895,9 +4560,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        &thread_id_owned,
-                        "msg-1",
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3927,6 +4589,7 @@ mod tests {
                         history.last(),
                         Some(InfinityMessage::Assistant {
                             content: AssistantContent::Reasoning(_),
+                            ..
                         })
                     ),
                     "history must not end on a reasoning block, got: {:?}",
@@ -3936,10 +4599,183 @@ mod tests {
                     history.last(),
                     Some(InfinityMessage::Assistant {
                         content: AssistantContent::Text(t),
+                        ..
                     }) if t.text == "here is the answer"
                 ));
             })
             .await;
+    }
+
+    /// Stream `reasoning` followed by a sync tool call in round 1, then a final
+    /// text in round 2. Returns the committed history after the run and the
+    /// round-2 request's `chat_history`.
+    async fn run_reasoning_before_sync_tool_call(
+        reasoning: infinity_provider_protocol::message::Reasoning,
+    ) -> (Vec<InfinityMessage>, Vec<Message>) {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async move {
+                let (provider, mut ctrl) = mock_provider();
+                let convo_store = InMemoryConversationStore::new();
+                let hm = std::rc::Rc::new(
+                    make_history(
+                        &convo_store,
+                        vec![Message::User {
+                            content: vec![UserContent::text("echo something")],
+                        }],
+                    )
+                    .await,
+                );
+
+                let mut tool_names = HashSet::new();
+                tool_names.insert("echo_sync".to_owned());
+                let tool_defs = vec![ToolDefinition {
+                    name: "echo_sync".into(),
+                    description: "echoes".into(),
+                    parameters: serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}}),
+                }];
+                let mut tool_registry: HashMap<String, &dyn Tool<StubSender>> = HashMap::new();
+                tool_registry.insert("echo_sync".into(), &ECHO_TOOL);
+                let ctx = tool_context();
+                let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+
+                let hm_task = hm.clone();
+                let handle = tokio::task::spawn_local(async move {
+                    let stream = run_completion(
+                        &provider,
+                        "mock",
+                        false,
+                        &hm_task,
+                        &tool_names,
+                        &tool_defs,
+                        &tool_registry,
+                        &ctx,
+                        cancel_rx,
+                    );
+                    tokio::pin!(stream);
+                    while let Some(ev) = stream.next().await {
+                        ev.expect("receive stream event");
+                    }
+                });
+
+                // Round 1: the reasoning block arrives before the tool call.
+                let _req = ctrl.next_request().await;
+                ctrl.send_chunk(StreamChunk::Reasoning(reasoning));
+                ctrl.send_tool_call("tc-1", "echo_sync", serde_json::json!({"text": "hi"}));
+                ctrl.finish();
+
+                // Round 2: capture the replayed history, then finish.
+                let req2 = ctrl.next_request().await;
+                ctrl.send_text("done");
+                ctrl.finish();
+
+                handle.await.expect("await task handle");
+                let history = hm.history.borrow().clone();
+                (history, req2.chat_history.into_iter().collect())
+            })
+            .await
+    }
+
+    fn history_has_reasoning(
+        history: &[InfinityMessage],
+        expected: &infinity_provider_protocol::message::Reasoning,
+    ) -> bool {
+        history.iter().any(|m| {
+            matches!(
+                m,
+                InfinityMessage::Assistant {
+                    content: AssistantContent::Reasoning(r),
+                    ..
+                } if r == expected
+            )
+        })
+    }
+
+    fn chat_history_has_reasoning(
+        chat_history: &[Message],
+        expected: &infinity_provider_protocol::message::Reasoning,
+    ) -> bool {
+        chat_history.iter().any(|m| {
+            matches!(m, Message::Assistant { content }
+                if content.iter().any(|c| matches!(c, AssistantContent::Reasoning(r) if r == expected)))
+        })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn encrypted_reasoning_before_tool_call_is_kept_and_replayed() {
+        // OpenAI-style models return reasoning as an opaque
+        // encrypted blob with no signed text. It must be committed and sent
+        // back on the next request.
+        let reasoning = infinity_provider_protocol::message::Reasoning {
+            id: Some("rs-1".to_owned()),
+            content: vec![
+                infinity_provider_protocol::message::ReasoningContent::Encrypted(
+                    "opaque-blob".to_owned(),
+                ),
+            ],
+        };
+        let (history, chat_history) = run_reasoning_before_sync_tool_call(reasoning.clone()).await;
+        assert!(
+            history_has_reasoning(&history, &reasoning),
+            "encrypted reasoning must be committed to history, got: {history:?}"
+        );
+        assert!(
+            chat_history_has_reasoning(&chat_history, &reasoning),
+            "encrypted reasoning must be replayed in the next request, got: {chat_history:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn redacted_reasoning_before_tool_call_is_kept_and_replayed() {
+        // Anthropic `redacted_thinking` carries no signed text either.
+        let reasoning = infinity_provider_protocol::message::Reasoning {
+            id: None,
+            content: vec![
+                infinity_provider_protocol::message::ReasoningContent::Redacted {
+                    data: "redacted-payload".to_owned(),
+                },
+            ],
+        };
+        let (history, chat_history) = run_reasoning_before_sync_tool_call(reasoning.clone()).await;
+        assert!(
+            history_has_reasoning(&history, &reasoning),
+            "redacted reasoning must be committed to history, got: {history:?}"
+        );
+        assert!(
+            chat_history_has_reasoning(&chat_history, &reasoning),
+            "redacted reasoning must be replayed in the next request, got: {chat_history:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unsigned_text_reasoning_before_tool_call_is_skipped() {
+        // Unsigned text cannot be verified by the provider on replay, so it is
+        // still dropped.
+        let reasoning =
+            infinity_provider_protocol::message::Reasoning::new_with_signature("unsigned", None);
+        let (history, chat_history) = run_reasoning_before_sync_tool_call(reasoning).await;
+        assert!(
+            !history.iter().any(|m| matches!(
+                m,
+                InfinityMessage::Assistant {
+                    content: AssistantContent::Reasoning(_),
+                    ..
+                }
+            )),
+            "unsigned reasoning must not be committed, got: {history:?}"
+        );
+        assert!(
+            !chat_history
+                .iter()
+                .any(|m| matches!(m, Message::Assistant { content }
+                if content.iter().any(|c| matches!(c, AssistantContent::Reasoning(_))))),
+            "unsigned reasoning must not be replayed, got: {chat_history:?}"
+        );
+        // The tool round itself still completed normally.
+        assert!(history.iter().any(|m| matches!(
+            m,
+            InfinityMessage::ToolCall { call, .. } if call.id == "tc-1"
+        )));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3971,7 +4807,6 @@ mod tests {
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
-                    let thread_id = ThreadId::from("thread-1");
                     let stream = run_completion(
                         &provider,
                         "mock",
@@ -3981,9 +4816,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        &thread_id,
-                        "msg-1",
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4046,7 +4878,6 @@ mod tests {
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
-                    let thread_id = ThreadId::from("thread-1");
                     let stream = run_completion(
                         &provider,
                         "mock",
@@ -4056,9 +4887,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        &thread_id,
-                        "msg-1",
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4161,7 +4989,6 @@ mod tests {
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let hm_task = hm.clone();
-                let thread_id_owned = ThreadId::from("thread-1");
                 let handle = tokio::task::spawn_local(async move {
                     let stream = run_completion(
                         &provider,
@@ -4172,9 +4999,6 @@ mod tests {
                         &tool_defs,
                         &tool_registry,
                         &ctx,
-                        &thread_id_owned,
-                        "msg-1",
-                        None,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4250,10 +5074,9 @@ mod tests {
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
-                    let thread_id = ThreadId::from("thread-1");
                     let stream = run_completion(
                         &provider, "mock", false, &hm, &tool_names, &tool_defs, &tool_registry,
-                        &ctx, &thread_id, "msg-1", None, cancel_rx,
+                        &ctx, cancel_rx,
                     );
                     tokio::pin!(stream);
                     let mut got_done = false;
@@ -4373,6 +5196,7 @@ mod tests {
                 user_id: None,
                 thread_stack,
                 safe_spawn_point: None,
+                system_prompt: "test system prompt".to_owned(),
             },
             rx,
         )
@@ -4505,31 +5329,32 @@ mod tests {
     /// Feed a user text input through the same path a step uses
     /// (`handle_content`), as opposed to `make_history` which fabricates
     /// already-committed history.
-    fn add_user_input(
+    async fn add_user_input(
         hm: &HistoryManager<InMemoryConversationStore, InMemoryStateStore>,
         text: &str,
         message_id: &str,
     ) {
         let accepted = hm
-            .handle_content(
+            .handle_input(
                 InfinityMessage::User {
                     content: UserContent::text(text),
                 },
                 message_id.to_owned(),
             )
+            .await
             .expect("handle user input");
         assert!(accepted, "input should be accepted");
     }
 
     /// Feed a tool-result input through the same path a step uses.
-    fn add_tool_result_input(
+    async fn add_tool_result_input(
         hm: &HistoryManager<InMemoryConversationStore, InMemoryStateStore>,
         tool_call_id: &str,
         text: &str,
         message_id: &str,
     ) {
         let accepted = hm
-            .handle_content(
+            .handle_input(
                 InfinityMessage::ToolResult {
                     result: ToolResult {
                         id: tool_call_id.to_owned(),
@@ -4544,6 +5369,7 @@ mod tests {
                 },
                 message_id.to_owned(),
             )
+            .await
             .expect("handle tool result input");
         assert!(accepted, "tool result should be accepted");
     }
@@ -4557,7 +5383,6 @@ mod tests {
     ) -> Vec<String> {
         let (tool_names, tool_defs, tool_registry) = no_tools();
         let ctx = tool_context();
-        let thread_id = ThreadId::from("thread-1");
         let stream = run_completion(
             provider,
             "mock",
@@ -4567,9 +5392,6 @@ mod tests {
             &tool_defs,
             &tool_registry,
             &ctx,
-            &thread_id,
-            "msg-1",
-            None,
             cancel_rx,
         );
         tokio::pin!(stream);
@@ -4586,6 +5408,164 @@ mod tests {
             }
         }
         events
+    }
+
+    /// An in-memory store whose next `append_messages` fails when armed.
+    #[derive(Clone, Default)]
+    struct FailingAppendStore {
+        inner: InMemoryConversationStore,
+        fail_next_append: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ConversationStore for FailingAppendStore {
+        type Error = crate::stores::InMemoryStoreError;
+
+        async fn append_messages(
+            &self,
+            thread_id: &ThreadId<str>,
+            messages: Vec<(InfinityMessage, Option<String>)>,
+        ) -> Result<(), Self::Error> {
+            if self
+                .fail_next_append
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(crate::stores::InMemoryStoreError("injected".to_owned()));
+            }
+            self.inner.append_messages(thread_id, messages).await
+        }
+
+        async fn ensure_root_thread(&self, t: &ThreadId<str>) -> Result<(), Self::Error> {
+            self.inner.ensure_root_thread(t).await
+        }
+        async fn thread_exists(&self, t: &ThreadId<str>) -> Result<bool, Self::Error> {
+            self.inner.thread_exists(t).await
+        }
+        async fn load_history_up_to(
+            &self,
+            t: &ThreadId<str>,
+            start_from: Option<i64>,
+            up_to: Option<i64>,
+        ) -> Result<Vec<InfinityMessage>, Self::Error> {
+            self.inner.load_history_up_to(t, start_from, up_to).await
+        }
+        async fn is_message_processed(
+            &self,
+            t: &ThreadId<str>,
+            id: &str,
+        ) -> Result<bool, Self::Error> {
+            self.inner.is_message_processed(t, id).await
+        }
+        async fn spawn_thread(
+            &self,
+            parent: &ThreadId<str>,
+            call: &ToolCallId<str>,
+            is_event: bool,
+            context: SpawnContext,
+        ) -> Result<ThreadId, Self::Error> {
+            self.inner
+                .spawn_thread(parent, call, is_event, context)
+                .await
+        }
+        async fn is_thread_closed(&self, t: &ThreadId<str>) -> Result<bool, Self::Error> {
+            self.inner.is_thread_closed(t).await
+        }
+        async fn close_thread(&self, t: &ThreadId<str>) -> Result<(), Self::Error> {
+            self.inner.close_thread(t).await
+        }
+        async fn is_subscription_event_thread(
+            &self,
+            t: &ThreadId<str>,
+        ) -> Result<bool, Self::Error> {
+            self.inner.is_subscription_event_thread(t).await
+        }
+        async fn is_fresh_context_thread(&self, t: &ThreadId<str>) -> Result<bool, Self::Error> {
+            self.inner.is_fresh_context_thread(t).await
+        }
+        async fn get_thread_parent_info(
+            &self,
+            t: &ThreadId<str>,
+        ) -> Result<Option<(ThreadId, ToolCallId)>, Self::Error> {
+            self.inner.get_thread_parent_info(t).await
+        }
+        async fn get_ancestor_chain(
+            &self,
+            t: &ThreadId<str>,
+        ) -> Result<Vec<(ThreadId, i64)>, Self::Error> {
+            self.inner.get_ancestor_chain(t).await
+        }
+        async fn mark_thread_as_compaction(&self, t: &ThreadId<str>) -> Result<(), Self::Error> {
+            self.inner.mark_thread_as_compaction(t).await
+        }
+        async fn is_compaction_thread(&self, t: &ThreadId<str>) -> Result<bool, Self::Error> {
+            self.inner.is_compaction_thread(t).await
+        }
+        async fn get_thread_spawn_order(
+            &self,
+            t: &ThreadId<str>,
+        ) -> Result<Option<i64>, Self::Error> {
+            self.inner.get_thread_spawn_order(t).await
+        }
+        async fn save_compaction_summary(
+            &self,
+            t: &ThreadId<str>,
+            summary: &str,
+            up_to_order: i64,
+            system_prompt: Option<&str>,
+        ) -> Result<(), Self::Error> {
+            self.inner
+                .save_compaction_summary(t, summary, up_to_order, system_prompt)
+                .await
+        }
+        async fn load_latest_compaction_summary_up_to(
+            &self,
+            t: &ThreadId<str>,
+            up_to_order: Option<i64>,
+        ) -> Result<Option<crate::stores::CompactionSummary>, Self::Error> {
+            self.inner
+                .load_latest_compaction_summary_up_to(t, up_to_order)
+                .await
+        }
+    }
+
+    /// A failed sync loses nothing: the batch is retried by the next sync,
+    /// ahead of anything committed since, so the log has no gap and the
+    /// failed batch's dedup ids still reach the store.
+    #[tokio::test]
+    async fn failed_sync_is_retried_in_order() {
+        let store = FailingAppendStore::default();
+        let hm = HistoryManager::new_with_history(
+            store.clone(),
+            InMemoryStateStore::new(),
+            "thread-1".into(),
+        )
+        .await
+        .expect("create history manager");
+        let user = |text: &str| InfinityMessage::User {
+            content: UserContent::text(text),
+        };
+
+        hm.handle_input(user("first"), "m1".to_owned())
+            .await
+            .expect("first");
+        hm.mark_inputs_model_validated();
+        store
+            .fail_next_append
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        hm.sync().await.expect_err("injected append failure");
+
+        hm.handle_input(user("second"), "m2".to_owned())
+            .await
+            .expect("second");
+        hm.mark_inputs_model_validated();
+        hm.sync().await.expect("retry succeeds");
+
+        let stored = store
+            .inner
+            .thread_messages(ThreadId::from_ref("thread-1"))
+            .expect("thread has messages");
+        let ids: Vec<Option<&str>> = stored.iter().map(|(_, id)| id.as_deref()).collect();
+        assert_eq!(ids, vec![Some("m1"), Some("m2")]);
     }
 
     /// The messages persisted for `thread-1`, debug-formatted for asserts.
@@ -4617,7 +5597,7 @@ mod tests {
                 let (provider, mut ctrl) = mock_provider();
                 let convo_store = InMemoryConversationStore::new();
                 let hm = make_history(&convo_store, vec![]).await;
-                add_user_input(&hm, "HUGE INPUT", "msg-huge");
+                add_user_input(&hm, "HUGE INPUT", "msg-huge").await;
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
@@ -4669,7 +5649,7 @@ mod tests {
                     ],
                 )
                 .await;
-                add_tool_result_input(&hm, "tc-1", "HUGE RESULT", "msg-tr");
+                add_tool_result_input(&hm, "tc-1", "HUGE RESULT", "msg-tr").await;
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
@@ -4732,7 +5712,7 @@ mod tests {
                 )
                 .await;
                 let accepted = hm
-                    .handle_content(
+                    .handle_input(
                         InfinityMessage::SubscriptionEvent {
                             result: Box::new(ToolResult {
                                 id: "evt-1".to_owned(),
@@ -4753,6 +5733,7 @@ mod tests {
                         },
                         "msg-evt".to_owned(),
                     )
+                    .await
                     .expect("handle subscription event");
                 assert!(accepted);
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
@@ -4820,8 +5801,8 @@ mod tests {
                 .await;
                 // The tool result arrives first, then a huge user input
                 // interrupts before the model produced any output.
-                add_tool_result_input(&hm, "tc-1", "normal tool result", "msg-tr");
-                add_user_input(&hm, "HUGE USER INPUT", "msg-huge");
+                add_tool_result_input(&hm, "tc-1", "normal tool result", "msg-tr").await;
+                add_user_input(&hm, "HUGE USER INPUT", "msg-huge").await;
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
@@ -4907,7 +5888,7 @@ mod tests {
                     ],
                 )
                 .await;
-                add_tool_result_input(&hm, "tc-1", "HUGE RESULT", "msg-tr");
+                add_tool_result_input(&hm, "tc-1", "HUGE RESULT", "msg-tr").await;
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
@@ -4956,7 +5937,7 @@ mod tests {
 
                 // A later user input does not need to interrupt anything —
                 // the call is already answered in memory.
-                add_user_input(&hm, "hello again", "msg-next");
+                add_user_input(&hm, "hello again", "msg-next").await;
                 let history = format!("{:?}", hm.history.borrow());
                 assert!(history.contains(TOOL_CALL_INTERRUPTED_TEXT));
                 assert!(history.contains("hello again"));
@@ -4976,7 +5957,7 @@ mod tests {
                 let (provider, mut ctrl) = mock_provider();
                 let convo_store = InMemoryConversationStore::new();
                 let hm = make_history(&convo_store, vec![]).await;
-                add_user_input(&hm, "hello there", "msg-1");
+                add_user_input(&hm, "hello there", "msg-1").await;
                 let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
@@ -5015,7 +5996,7 @@ mod tests {
                 let (provider, mut ctrl) = mock_provider();
                 let convo_store = InMemoryConversationStore::new();
                 let hm = make_history(&convo_store, vec![]).await;
-                add_user_input(&hm, "hello there", "msg-1");
+                add_user_input(&hm, "hello there", "msg-1").await;
                 let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
@@ -5055,7 +6036,7 @@ mod tests {
                 let (provider, mut ctrl) = mock_provider();
                 let convo_store = InMemoryConversationStore::new();
                 let hm = make_history(&convo_store, vec![]).await;
-                add_user_input(&hm, "hi", "msg-1");
+                add_user_input(&hm, "hi", "msg-1").await;
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
@@ -5096,7 +6077,7 @@ mod tests {
                 let (provider, mut ctrl) = mock_provider();
                 let convo_store = InMemoryConversationStore::new();
                 let hm = make_history(&convo_store, vec![]).await;
-                add_user_input(&hm, "hi", "msg-1");
+                add_user_input(&hm, "hi", "msg-1").await;
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
@@ -5131,7 +6112,7 @@ mod tests {
                 let (provider, mut ctrl) = mock_provider();
                 let convo_store = InMemoryConversationStore::new();
                 let hm = make_history(&convo_store, vec![]).await;
-                add_user_input(&hm, "hi", "msg-1");
+                add_user_input(&hm, "hi", "msg-1").await;
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
@@ -5166,7 +6147,7 @@ mod tests {
     async fn sync_does_not_persist_inputs_before_model_output() {
         let store = InMemoryConversationStore::new();
         let hm = make_history(&store, vec![]).await;
-        add_user_input(&hm, "not yet validated", "msg-1");
+        add_user_input(&hm, "not yet validated", "msg-1").await;
         hm.sync().await.expect("sync");
         assert!(
             !persisted(&store).contains("not yet validated"),
@@ -5182,11 +6163,11 @@ mod tests {
     async fn flushing_model_output_with_unvalidated_inputs_panics() {
         let store = InMemoryConversationStore::new();
         let hm = make_history(&store, vec![]).await;
-        add_user_input(&hm, "pending input", "msg-1");
+        add_user_input(&hm, "pending input", "msg-1").await;
         hm.handle_completion(
             &StreamChunk::Text("model output".to_owned()),
-            "completion-1".to_owned(),
             None,
+            &ContextWatermark::Uncompacted,
         );
         // Flushing without validating the pending input first violates
         // sequentiality.
@@ -5199,7 +6180,7 @@ mod tests {
     async fn safe_spawn_point_excludes_unvalidated_inputs() {
         let store = InMemoryConversationStore::new();
         let hm = make_history(&store, vec![]).await;
-        add_user_input(&hm, "not persisted yet", "msg-1");
+        add_user_input(&hm, "not persisted yet", "msg-1").await;
         assert_eq!(
             hm.safe_spawn_point(),
             0,

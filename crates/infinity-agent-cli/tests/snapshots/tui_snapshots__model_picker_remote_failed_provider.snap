@@ -1,0 +1,28 @@
+---
+source: crates/infinity-agent-cli/tests/tui_snapshots.rs
+expression: screen
+---
+┌────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│Infinity Agent CLI                                                              │
+│Type your messages below. /help for commands. Ctrl+C to exit.                   │
+│                                                                                │
+│                                                                                │
+│✦ Loading session — thread devbox/aaa-bbb                                       │
+│✦ Provider 'bedrock' on remote 'devbox' is unavailable: failed to list models: c│
+│redentials expired                                                              │
+│                                                                                │
+│────────────────────────────────────────────────────────────────────────────────│
+│ remote-prov Remote Large               200k ctx                                │
+│ remote-prov Remote Small                 8k ctx                                │
+│                                                                                │
+│↑↓ navigate  enter select  esc cancel     remote-prov: Remote Large · 0% context│
+└────────────────────────────────────────────────────────────────────────────────┘
+cursor: row=13 col=18 (hidden)
+title: Remote session

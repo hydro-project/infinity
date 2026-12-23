@@ -1,9 +1,9 @@
 use async_trait::async_trait;
-use infinity_provider_protocol::message::AssistantContent;
 
 use rap_protocol::{ChoiceId, ThreadId, ToolCallId};
 
-use crate::message::{InfinityMessage, InputMessage};
+use crate::message::{ContextWatermark, InfinityMessage, InputMessage};
+use crate::stores::CompactionSummary;
 use crate::system::UserChoice;
 
 /// How much of the parent's conversation history a newly spawned child
@@ -20,6 +20,38 @@ pub enum SpawnContext {
     /// any ancestor's) messages. Instructions sent to the child must be
     /// fully self-contained.
     Fresh,
+}
+
+/// A thread's history as the model sees it, with its bookkeeping (see
+/// [`ConversationStore::load_history_view`]).
+#[derive(Debug, Clone)]
+pub struct HistoryView {
+    pub history: Vec<InfinityMessage>,
+    /// The absolute store index the leaf thread's own compaction covers, if
+    /// the view is headed by the leaf's compaction.
+    pub compacted_up_to: Option<i64>,
+    /// How many messages at the front of `history` come from ancestors.
+    pub ancestor_prefix_len: usize,
+    /// Which compaction heads the view.
+    pub watermark: ContextWatermark,
+    /// The frozen top-level system prompt of the view: the heading
+    /// compaction's, else the first [`InfinityMessage::SystemPrompt`]
+    /// record. `None` if neither exists yet (a new tree or fresh fork, or a
+    /// summary written before prompts were recorded with it).
+    pub system_prompt: Option<String>,
+}
+
+/// The view's system prompt: `compaction_prompt`, else the first record.
+fn view_system_prompt(
+    compaction_prompt: Option<String>,
+    history: &[InfinityMessage],
+) -> Option<String> {
+    compaction_prompt.or_else(|| {
+        history.iter().find_map(|msg| match msg {
+            InfinityMessage::SystemPrompt { text } => Some(text.clone()),
+            _ => None,
+        })
+    })
 }
 
 /// Persistent conversation history storage (DSQL in Lambda, in-memory for CLI).
@@ -64,22 +96,43 @@ pub trait ConversationStore: Send + Sync + Clone {
         &self,
         thread_id: &ThreadId<str>,
     ) -> Result<(Vec<InfinityMessage>, Option<i64>, usize), Self::Error> {
+        let view = self.load_history_view(thread_id).await?;
+        Ok((view.history, view.compacted_up_to, view.ancestor_prefix_len))
+    }
+
+    /// Like [`load_history_with_ancestors`](Self::load_history_with_ancestors),
+    /// additionally reporting the [`ContextWatermark`] of the loaded view.
+    async fn load_history_view(
+        &self,
+        thread_id: &ThreadId<str>,
+    ) -> Result<HistoryView, Self::Error> {
         // Check the thread itself first
-        if let Ok(Some((summary, compacted_up_to))) = self
+        if let Ok(Some(CompactionSummary {
+            summary,
+            up_to_order: compacted_up_to,
+            system_prompt,
+        })) = self
             .load_latest_compaction_summary_up_to(thread_id, None)
             .await
         {
-            let mut combined = vec![InfinityMessage::Assistant {
-                content: AssistantContent::text(format!(
-                    "[Compacted conversation summary]\n{}",
-                    summary
-                )),
-            }];
+            let mut combined = vec![InfinityMessage::assistant_text(format!(
+                "[Compacted conversation summary]\n{}",
+                summary
+            ))];
             combined.extend(
                 self.load_history_up_to(thread_id, Some(compacted_up_to), None)
                     .await?,
             );
-            return Ok((combined, Some(compacted_up_to), 0));
+            return Ok(HistoryView {
+                system_prompt: view_system_prompt(system_prompt, &combined),
+                history: combined,
+                compacted_up_to: Some(compacted_up_to),
+                ancestor_prefix_len: 0,
+                watermark: ContextWatermark::Compacted {
+                    thread_id: thread_id.to_owned(),
+                    up_to: compacted_up_to,
+                },
+            });
         }
 
         let mut ancestors = self.get_ancestor_chain(thread_id).await?;
@@ -105,27 +158,39 @@ pub trait ConversationStore: Send + Sync + Clone {
         let mut compaction_summary = None;
         for i in (0..ancestors.len()).rev() {
             let (ref tid, cutoff) = ancestors[i];
-            if let Ok(Some((summary, compacted_up_to))) = self
+            if let Ok(Some(summary)) = self
                 .load_latest_compaction_summary_up_to(tid, Some(cutoff))
                 .await
             {
                 compaction_idx = Some(i);
-                compaction_summary = Some((summary, compacted_up_to));
+                compaction_summary = Some(summary);
                 break;
             }
         }
 
         let mut combined = Vec::new();
+        let mut watermark = ContextWatermark::Uncompacted;
+        let mut compaction_prompt = None;
 
-        if let (Some(idx), Some((summary, compacted_up_to))) = (compaction_idx, compaction_summary)
+        if let (
+            Some(idx),
+            Some(CompactionSummary {
+                summary,
+                up_to_order: compacted_up_to,
+                system_prompt,
+            }),
+        ) = (compaction_idx, compaction_summary)
         {
+            compaction_prompt = system_prompt;
+            watermark = ContextWatermark::Compacted {
+                thread_id: ancestors[idx].0.clone(),
+                up_to: compacted_up_to,
+            };
             // Prepend the compaction summary (covers all ancestors before idx + ancestor idx's messages up to compacted_up_to)
-            combined.push(InfinityMessage::Assistant {
-                content: AssistantContent::text(format!(
-                    "[Compacted conversation summary]\n{}",
-                    summary
-                )),
-            });
+            combined.push(InfinityMessage::assistant_text(format!(
+                "[Compacted conversation summary]\n{}",
+                summary
+            )));
             // Load remaining messages from the compacted ancestor (after summary, up to cutoff)
             let (_, cutoff) = &ancestors[idx];
             combined.extend(
@@ -145,14 +210,41 @@ pub trait ConversationStore: Send + Sync + Clone {
 
         let ancestor_prefix_len = combined.len();
         combined.extend(self.load_history_up_to(thread_id, None, None).await?);
-        Ok((combined, None, ancestor_prefix_len))
+        Ok(HistoryView {
+            system_prompt: view_system_prompt(compaction_prompt, &combined),
+            history: combined,
+            compacted_up_to: None,
+            ancestor_prefix_len,
+            watermark,
+        })
     }
 
+    /// Append entries to a thread's own history. Each input from the input
+    /// queue (including interrupt markers the runtime injects into it)
+    /// carries the dedup id it arrived under; content the runtime creates
+    /// while processing (model output, synthetic tool results, the interrupt
+    /// marker that settles a tool call) carries `None`. Only the ids are
+    /// ever consulted by [`is_message_processed`](Self::is_message_processed).
     async fn append_messages(
         &self,
         session_id: &ThreadId<str>,
-        messages: Vec<(InfinityMessage, String)>,
+        messages: Vec<(InfinityMessage, Option<String>)>,
     ) -> Result<(), Self::Error>;
+
+    /// Whether a message with dedup id `message_id` has already been
+    /// persisted to `thread_id`'s own history.
+    ///
+    /// The runtime consults this for each incoming input it has not seen in
+    /// its own lifetime, so a redelivered input (after a crash, or a retried
+    /// delivery) is not appended twice. The answer is a point lookup against
+    /// the persisted history rather than a separately recorded set, so a
+    /// crash between two writes can never leave a message persisted without
+    /// its dedup id (or vice versa).
+    async fn is_message_processed(
+        &self,
+        thread_id: &ThreadId<str>,
+        message_id: &str,
+    ) -> Result<bool, Self::Error>;
 
     async fn spawn_thread(
         &self,
@@ -206,6 +298,7 @@ pub trait ConversationStore: Send + Sync + Clone {
         thread_id: &ThreadId<str>,
         summary: &str,
         up_to_order: i64,
+        system_prompt: Option<&str>,
     ) -> Result<(), Self::Error>;
 
     /// Load the latest compaction summary. When `up_to_order` is `Some(n)`,
@@ -214,28 +307,18 @@ pub trait ConversationStore: Send + Sync + Clone {
         &self,
         thread_id: &ThreadId<str>,
         up_to_order: Option<i64>,
-    ) -> Result<Option<(String, i64)>, Self::Error>;
+    ) -> Result<Option<CompactionSummary>, Self::Error>;
 }
 
-/// Key-value state store for processed message IDs, metadata, toolset caches
-/// (DynamoDB in Lambda, in-memory HashMap for CLI).
+/// Key-value state store for session metadata, active subscriptions and
+/// pending user choices (DynamoDB in Lambda, in-memory HashMap for CLI).
+///
+/// Processed message ids are deliberately *not* part of this store: they are
+/// looked up in the conversation history itself (see
+/// [`ConversationStore::is_message_processed`]).
 #[async_trait]
 pub trait StateStore: Send + Sync + Clone {
     type Error: std::error::Error + Send + Sync + 'static;
-
-    /// Durably deduplicated message IDs for this thread. Only inputs that are
-    /// not naturally idempotent are tracked (user text and subscription
-    /// events); tool results are deduplicated against history itself.
-    async fn get_processed_ids(
-        &self,
-        thread_id: &ThreadId<str>,
-    ) -> Result<std::collections::HashSet<String>, Self::Error>;
-
-    async fn add_processed_message_ids(
-        &self,
-        thread_id: &ThreadId<str>,
-        message_ids: Vec<String>,
-    ) -> Result<(), Self::Error>;
 
     async fn get_metadata(
         &self,

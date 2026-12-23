@@ -42,6 +42,7 @@ http-body-util = "0.1"
 tokio-util = { version = "0.7", features = ["codec", "rt"] }
 bytes = "1"
 dirs = "6"
+tempfile = { workspace = true }
 tokio-tungstenite = "0.26"
 include_dir = { version = "0.7", optional = true }
 
@@ -56,15 +57,15 @@ nix = { version = "0.31", features = ["signal"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+axum = { workspace = true }
 rap-test-servers = { path = "../rap-test-servers" }
-tempfile = { workspace = true }
 infinity-provider-protocol = { path = "../infinity-provider-protocol", version = "^0.2.0", features = ["mock"] }
 insta = { workspace = true }
 
 [features]
 bundled-web = ["dep:include_dir"]
 # End-to-end tests of the bundled web UI driven through a real browser
-# (tests/web_e2e.rs). Requires npm (to build the web assets) and Playwright
+# (tests/web_e2e/). Requires npm (to build the web assets) and Playwright
 # browsers (`npx playwright@1.60.0 install chromium`).
 e2e-web = ["bundled-web", "dep:playwright-rs"]
 

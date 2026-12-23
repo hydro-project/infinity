@@ -208,8 +208,8 @@ where
     /// The thread is waiting for the result of a dispatched tool call whose
     /// tool represents in-flight work (i.e. it is not a passive tool like the
     /// sleep family). While this is `Some`, deferrable synthetic events must
-    /// not be processed — doing so would inject an "interrupted" result for
-    /// a call that is actually still running.
+    /// not be processed — doing so would settle a call that is actually
+    /// still running as interrupted.
     ///
     /// If the thread's configuration has not been resolved yet (no step has
     /// run), the call is conservatively treated as active.
@@ -235,6 +235,26 @@ where
     pub fn awaiting_tool_result(&self) -> bool {
         self.pending_tool_call()
             .is_some_and(|(_, name)| name != CLOSE_THREAD_TOOL)
+    }
+
+    /// Whether `msg` is a compaction thread's close report. It is applied as
+    /// a compaction rather than shown to the model (see `prepare_input`), so
+    /// it is never deferred behind a pending tool call — later inputs must
+    /// see the compacted view.
+    pub(crate) async fn is_compaction_report(&self, msg: &InputMessage) -> Result<bool, BoxError> {
+        let Some(SyntheticKind::Tagged(TaggedSyntheticKind::ThreadReport {
+            child_thread_id,
+            closed: true,
+            ..
+        })) = &msg.synthetic
+        else {
+            return Ok(false);
+        };
+        self.inner
+            .conversation_store
+            .is_compaction_thread(child_thread_id)
+            .await
+            .map_err(|e| Box::new(e) as BoxError)
     }
 
     /// Apply the deferral policy to a batch of inputs.
@@ -282,7 +302,10 @@ where
 
         let mut batch = Vec::new();
         for (msg, id) in inputs {
-            if is_deferrable_synthetic_event(&msg) && defer.push(msg.clone(), id.clone()).await? {
+            if is_deferrable_synthetic_event(&msg)
+                && !self.is_compaction_report(&msg).await?
+                && defer.push(msg.clone(), id.clone()).await?
+            {
                 continue;
             }
             batch.push((msg, id));
@@ -431,19 +454,28 @@ where
         // happens (interruption notifications below already need the
         // notifier; a completion needs the tools).
         let config = self.resolved_config().await?;
+        // Before any input is folded, so a first record is a plain
+        // known-safe append (see `ensure_system_prompt`).
+        self.history
+            .ensure_system_prompt(event_processor::configured_system_prompt(
+                config.extra_system_prompt.as_deref(),
+            ));
 
         // ── Prepare phase: fold each input into history ──
         let mut any_ready = false;
-        let mut last_message_id = String::new();
         for (input_msg, message_id) in inputs {
-            if self
-                .prepare_one(input_msg, message_id.clone(), observer)
-                .await?
-            {
+            if self.prepare_one(input_msg, message_id, observer).await? {
                 any_ready = true;
-                last_message_id = message_id;
             }
         }
+
+        // ── Commit barrier: everything known-safe after folding the inputs
+        // (an interrupt marker settling a tool call, a partial turn flushed
+        // by a cancelled step) becomes durable before anything external
+        // reacts to it — before tools are cancelled below and before the
+        // model is invoked. Unvalidated inputs are untouched by `sync`, so
+        // this is always safe to do unconditionally. ──
+        self.history.sync().await?;
 
         // Best-effort: notify RAP tool servers about interrupted tool calls.
         // Dismissing the associated pending user choices is a durable state
@@ -473,11 +505,8 @@ where
         }
 
         if !any_ready {
-            // Commit anything already known-safe (e.g. processed IDs from
-            // deduped inputs). Interruption results and other fresh inputs
-            // stay unvalidated — and unpersisted — until a completion
-            // produces model output for them.
-            self.history.sync().await?;
+            // Fresh inputs stay unvalidated — and unpersisted — until a
+            // completion produces model output for them.
             return Ok(StepOutcome::Skipped);
         }
 
@@ -514,6 +543,7 @@ where
             // Stamped per-call during synchronous tool execution (see
             // `run_completion`); meaningless at step scope.
             safe_spawn_point: None,
+            system_prompt: self.history.system_prompt(),
         };
 
         observer.on_event(&thread_id, &AgentEvent::CompletionStarted);
@@ -531,9 +561,6 @@ where
                 &tool_defs,
                 &tool_registry,
                 &tool_context,
-                &thread_id,
-                &last_message_id,
-                config.extra_system_prompt.as_deref(),
                 cancel,
             ));
 

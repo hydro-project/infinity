@@ -62,6 +62,10 @@ pub struct ToolContext<M: InputSender> {
     /// instead, so the call survives parent-side compaction). Only set
     /// during synchronous tool execution; `None` elsewhere.
     pub safe_spawn_point: Option<usize>,
+    /// The calling thread's frozen system prompt. `spawn_thread` seeds it
+    /// into fresh-context children, whose views exclude the parent's record
+    /// of it.
+    pub system_prompt: String,
 }
 
 #[async_trait]

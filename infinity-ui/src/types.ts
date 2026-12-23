@@ -30,15 +30,76 @@ export interface ModelInfo {
   context_window: number;
 }
 
+/**
+ * A configured model provider that failed to start (or to list its models)
+ * when the daemon booted. Its models are missing from `available_models`.
+ */
+export interface ProviderFailure {
+  provider_id: string;
+  error: string;
+}
+
 /** Globally unique reference to a model: provider id + provider-scoped id. */
 export interface ModelRef {
   provider_id: string;
   model_id: string;
 }
 
+/**
+ * Connection state of a configured remote daemon. Serialized as an
+ * externally-tagged Rust enum (like `DaemonMessage`).
+ */
+export type RemoteStatus =
+  | "Connecting"
+  | {
+      Connected: {
+        available_models: ModelInfo[];
+        failed_providers?: ProviderFailure[];
+      };
+    }
+  | { Disconnected: { reason: string } };
+
 export interface RemoteInfo {
   name: string;
-  status: string;
+  status: RemoteStatus;
+}
+
+/**
+ * The remote daemon hosting a thread, from its wire encoding
+ * (`"{remote}/{id}"`), or `null` for a thread on the local daemon.
+ */
+export function remoteOfThread(threadRef: string): string | null {
+  const slash = threadRef.indexOf("/");
+  return slash === -1 ? null : threadRef.slice(0, slash);
+}
+
+export type RemoteStatusKind = "connected" | "connecting" | "disconnected";
+
+export function remoteStatusKind(status: RemoteStatus): RemoteStatusKind {
+  if (status === "Connecting") return "connecting";
+  if ("Connected" in status) return "connected";
+  return "disconnected";
+}
+
+/** Human-readable status, e.g. for the sidebar banner. */
+export function remoteStatusLabel(status: RemoteStatus): string {
+  if (status === "Connecting") return "connecting";
+  if ("Connected" in status) return "connected";
+  return `disconnected: ${status.Disconnected.reason}`;
+}
+
+/** The remote's model catalog, or `[]` when it is not connected. */
+export function remoteModels(status: RemoteStatus): ModelInfo[] {
+  return status !== "Connecting" && "Connected" in status
+    ? status.Connected.available_models
+    : [];
+}
+
+/** The remote's failed providers, or `[]` when it is not connected. */
+export function remoteFailedProviders(status: RemoteStatus): ProviderFailure[] {
+  return status !== "Connecting" && "Connected" in status
+    ? (status.Connected.failed_providers ?? [])
+    : [];
 }
 
 export interface TokenUsage {
@@ -66,6 +127,7 @@ export type DaemonMessage =
         default_context_window: number;
         provider_name: string;
         remotes: RemoteInfo[];
+        failed_providers?: ProviderFailure[];
       };
     }
   | {

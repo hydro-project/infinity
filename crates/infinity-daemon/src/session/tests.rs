@@ -51,16 +51,19 @@ async fn two_model_catalog(
         supports_image_input: false,
     };
     Arc::new(
-        ModelCatalog::new(vec![
-            (
-                "provider1".to_owned(),
-                Arc::new(SingleModelProvider::new(entry("model1"), model1)) as _,
-            ),
-            (
-                "provider2".to_owned(),
-                Arc::new(SingleModelProvider::new(entry("model2"), model2)) as _,
-            ),
-        ])
+        ModelCatalog::new(
+            vec![
+                (
+                    "provider1".to_owned(),
+                    Arc::new(SingleModelProvider::new(entry("model1"), model1)) as _,
+                ),
+                (
+                    "provider2".to_owned(),
+                    Arc::new(SingleModelProvider::new(entry("model2"), model2)) as _,
+                ),
+            ],
+            Vec::new(),
+        )
         .await
         .expect("build two-model catalog"),
     )
@@ -713,7 +716,8 @@ async fn shut_down_session_events_do_not_wake_threads() {
                 crate::session_store::SessionStore::load(
                     &dir.path().join("sessions.json").to_string_lossy(),
                     change_tx,
-                ),
+                )
+                .expect("load session index"),
             ));
             {
                 let mut store = session_store.lock().await;

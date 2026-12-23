@@ -179,10 +179,12 @@ fn reasoning_block(
     }
 
     let text = reasoning.display_text();
-    if text.is_empty() {
+    // A signed block may legitimately have empty (summarized-away) text; it
+    // must still be replayed because later signatures can be bound to it.
+    if text.is_empty() && reasoning.first_signature().is_none() {
         return Err(CompletionError::provider(
             ErrorClass::Fatal,
-            "AWS Bedrock reasoning conversion requires at least one text or summary block",
+            "AWS Bedrock reasoning conversion requires a signature or at least one text or summary block",
         ));
     }
 
@@ -403,6 +405,25 @@ mod tests {
             content: vec![AssistantContent::Reasoning(reasoning)],
         }]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn signed_empty_reasoning_converts() {
+        let converted = messages(vec![Message::Assistant {
+            content: vec![AssistantContent::Reasoning(Reasoning::new_with_signature(
+                "",
+                Some("sig-1".to_owned()),
+            ))],
+        }])
+        .expect("signed empty reasoning must convert");
+        let bedrock::ContentBlock::ReasoningContent(bedrock::ReasoningContentBlock::ReasoningText(
+            block,
+        )) = &converted[0].content[0]
+        else {
+            panic!("expected reasoning text block");
+        };
+        assert_eq!(block.text(), "");
+        assert_eq!(block.signature(), Some("sig-1"));
     }
 
     #[test]

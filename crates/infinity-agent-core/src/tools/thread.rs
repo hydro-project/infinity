@@ -159,27 +159,46 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M> for Spawn
             },
             display_as: None,
         };
+        // A fresh-context child's view excludes the parent's system prompt
+        // record, so seed it ahead of the spawn call: the tree keeps one
+        // frozen prompt, and the call stays the child's `history.last()`.
+        let mut seed = Vec::new();
+        if fresh_context {
+            seed.push((
+                InfinityMessage::SystemPrompt {
+                    text: context.system_prompt.clone(),
+                },
+                None,
+            ));
+        }
+        seed.push((spawn_tool_call, None));
         if let Err(e) = self
             .conversation_store
-            .append_messages(
-                &new_thread_id,
-                vec![(spawn_tool_call, format!("{}-spawn-call", id))],
-            )
+            .append_messages(&new_thread_id, seed)
             .await
         {
             tracing::error!("failed to seed child thread with spawn call: {e}");
             return error_result(format!("Error: failed to seed child thread: {e}"));
         }
 
+        // The system prompt carries no thread IDs (it must be identical for
+        // every thread in a tree), so tell the child its full stack here.
+        let child_stack = context
+            .thread_stack
+            .iter()
+            .chain(std::iter::once(&new_thread_id))
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
         let child_instructions = if fresh_context {
             format!(
-                "You are now INSIDE a newly created thread with a FRESH context. Your thread ID is {}. You do NOT inherit any conversation history from your parent thread: the instructions above are your ONLY context, so do not assume any other background. Follow the instructions exactly. Use report_to_parent to send results to the parent, and call close_thread with your thread ID when you are done.",
-                new_thread_id
+                "You are now INSIDE a newly created thread with a FRESH context. Your thread ID is {} and your thread stack is [{}]. You do NOT inherit any conversation history from your parent thread: the instructions above are your ONLY context, so do not assume any other background. Follow the instructions exactly. Use report_to_parent to send results to the parent, and call close_thread with your thread ID when you are done.",
+                new_thread_id, child_stack
             )
         } else {
             format!(
-                "You are now INSIDE the thread that you requested to create. Your thread ID is {}. Your next task is to exactly follow these instructions: {}\n. Start by repeating to yourself the instructions, ignoring thinking from the parent context. Make sure to not be confused by the parent context. If the parent was planning to spawn more threads, you should not.",
-                new_thread_id, instructions
+                "You are now INSIDE the thread that you requested to create. Your thread ID is {} and your thread stack is [{}]. Your next task is to exactly follow these instructions: {}\n. Start by repeating to yourself the instructions, ignoring thinking from the parent context. Make sure to not be confused by the parent context. If the parent was planning to spawn more threads, you should not.",
+                new_thread_id, child_stack, instructions
             )
         };
 
@@ -307,6 +326,7 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static> Tool<M> for Repor
             synthetic: Some(SyntheticKind::Tagged(TaggedSyntheticKind::ThreadReport {
                 tool_call_id: spawn_tool_call_id,
                 child_thread_id: context.group_id.clone(),
+                closed: false,
             })),
             display_as: None,
             subscription: false,
@@ -428,108 +448,44 @@ impl<M: InputSender + 'static, C: ConversationStore + 'static, H: HttpClient + '
 
         tracing::info!("Closed thread {}", thread_id);
 
-        // Handle compaction threads: store summary and skip normal parent reporting
-        let is_compaction = self
-            .conversation_store
-            .is_compaction_thread(&thread_id)
-            .await
-            .unwrap_or(false);
-
-        if is_compaction {
-            if let Some(report_text) = report {
-                let up_to_order = self
-                    .conversation_store
-                    .get_thread_spawn_order(&thread_id)
-                    .await
-                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                    .unwrap_or(0);
-                self.conversation_store
-                    .save_compaction_summary(&parent_id, report_text, up_to_order)
-                    .await
-                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-                tracing::info!(
-                    "Stored compaction summary for thread {} up to order {}",
-                    parent_id,
-                    up_to_order
-                );
-            }
-
-            // Notify the parent thread to apply the compaction
-            let notify_msg = InputMessage {
-                content: InputMessageContent::User(UserContent::ToolResult(ToolResult {
-                    id: String::new(),
-                    call_id: None,
-                    content: vec![ToolResultContent::Text(Text {
-                        text: "Compaction complete".to_owned(),
-                    })],
-                })),
-                group_id: parent_id,
-                metadata: None,
-                synthetic: Some(SyntheticKind::Tagged(
-                    TaggedSyntheticKind::CompactionComplete,
-                )),
-                display_as: None,
-                subscription: false,
-            };
-            context
-                .message_sender
-                .send_to_input_queue(notify_msg, id.as_str())
-                .await?;
-            if let Some(ref notifier) = self.rap_notifier {
-                notifier.notify_thread_closed(&thread_id).await;
-            }
-            return Ok(());
-        }
-
-        let is_subscription = self
-            .conversation_store
-            .is_subscription_event_thread(&thread_id)
-            .await
-            .unwrap_or(false);
-
-        let report_text = if is_subscription {
-            report.map(|report_text| format!(
-                    "An event from your subscription {} was processed by a child thread {}. The subscription remains active. Report from the child:\n{}",
-                    spawn_tool_call_id, thread_id, report_text
-                ))
-        } else if let Some(report_text) = report {
-            Some(format!(
-                "Child thread with ID {} has shut down. Report from child thread: {}",
-                thread_id, report_text
-            ))
-        } else {
-            Some(format!("Child thread with ID {} has shut down", thread_id))
+        // Every child reports the same way: the raw report (no content if
+        // none). The parent decides what it means — a compaction thread's
+        // report is its summary, which the parent applies and records; other
+        // reports are worded and folded into its history (see
+        // `prepare_input`).
+        tracing::info!(
+            "Sending report from thread {} to parent {} via tool call {}",
+            thread_id,
+            parent_id,
+            spawn_tool_call_id
+        );
+        let report_message = InputMessage {
+            content: InputMessageContent::User(UserContent::ToolResult(ToolResult {
+                id: String::new(),
+                call_id: None,
+                content: report
+                    .map(|text| {
+                        ToolResultContent::Text(Text {
+                            text: text.to_owned(),
+                        })
+                    })
+                    .into_iter()
+                    .collect(),
+            })),
+            group_id: parent_id,
+            metadata: None,
+            synthetic: Some(SyntheticKind::Tagged(TaggedSyntheticKind::ThreadReport {
+                tool_call_id: spawn_tool_call_id,
+                child_thread_id: thread_id.clone(),
+                closed: true,
+            })),
+            display_as: None,
+            subscription: false,
         };
-
-        if let Some(report_text) = report_text {
-            tracing::info!(
-                "Sending report from thread {} to parent {} via tool call {}",
-                thread_id,
-                parent_id,
-                spawn_tool_call_id
-            );
-
-            let report_message = InputMessage {
-                content: InputMessageContent::User(UserContent::ToolResult(ToolResult {
-                    id: String::new(),
-                    call_id: None,
-                    content: vec![ToolResultContent::Text(Text { text: report_text })],
-                })),
-                group_id: parent_id,
-                metadata: None,
-                synthetic: Some(SyntheticKind::Tagged(TaggedSyntheticKind::ThreadReport {
-                    tool_call_id: spawn_tool_call_id,
-                    child_thread_id: thread_id.clone(),
-                })),
-                display_as: None,
-                subscription: false,
-            };
-
-            context
-                .message_sender
-                .send_to_input_queue(report_message, id.as_str())
-                .await?;
-        }
+        context
+            .message_sender
+            .send_to_input_queue(report_message, id.as_str())
+            .await?;
 
         // Best-effort: notify RAP tool servers that this thread has been closed
         // so they can clean up thread-specific resources (e.g. sandboxes).

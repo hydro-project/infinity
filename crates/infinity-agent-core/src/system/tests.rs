@@ -189,7 +189,7 @@ async fn user_text_interrupts_active_completion() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let (running, mut rx, mut ctrl, _conv) = start_system(vec![], None);
+            let (running, mut rx, mut ctrl, conv) = start_system(vec![], None);
             running
                 .send_user_text(ThreadId::from_ref("t1"), "first")
                 .await;
@@ -205,18 +205,30 @@ async fn user_text_interrupts_active_completion() {
                 .send_user_text(ThreadId::from_ref("t1"), "stop that")
                 .await;
             let req2 = ctrl.next_request().await;
-            let has_interrupt = req2.chat_history.into_iter().any(|m| {
-                if let infinity_provider_protocol::message::Message::User { content } = &m
-                    && let Some(UserContent::Text(t)) = content.first()
-                {
-                    return t.text.contains("<interrupt>");
-                }
-                false
-            });
-            assert!(has_interrupt, "interrupting input should carry the marker");
+            assert_eq!(
+                req2.chat_history.last(),
+                Some(&infinity_provider_protocol::message::Message::User {
+                    content: vec![UserContent::text("<interrupt>stop that")]
+                })
+            );
             ctrl.send_text("ok stopped");
             ctrl.finish();
+            // The cancelled first round reports its own completion first.
             collect_until_finished(&mut rx).await;
+            collect_until_finished(&mut rx).await;
+
+            // The interrupt is its own history entry; the text is stored as typed.
+            let stored = conv
+                .thread_messages(ThreadId::from_ref("t1"))
+                .unwrap_or_default();
+            assert!(
+                stored.windows(2).any(|w| matches!(
+                    w,
+                    [(crate::message::InfinityMessage::Interrupt, _), (crate::message::InfinityMessage::User { content: UserContent::Text(t) }, _)]
+                        if t.text == "stop that"
+                )),
+                "{stored:?}"
+            );
         })
         .await;
 }
@@ -411,6 +423,7 @@ async fn thread_report_deferred_during_async_tool_wait() {
                         synthetic: Some(SyntheticKind::Tagged(TaggedSyntheticKind::ThreadReport {
                             tool_call_id: "tc-async".into(),
                             child_thread_id: "child-1".into(),
+                            closed: false,
                         })),
                         display_as: None,
                         subscription: false,
@@ -512,7 +525,7 @@ async fn shutdown_persists_model_validated_tool_result() {
 /// arrived tool result must not persist that result: the model never
 /// validated it, and it could be the oversized input that permanently
 /// wedges the thread. The durable state keeps the tool call unanswered
-/// (a later user input settles it with a synthetic "interrupted" result).
+/// (a later user input settles it as interrupted).
 #[tokio::test(flavor = "current_thread")]
 async fn shutdown_does_not_persist_unvalidated_tool_result() {
     let local = tokio::task::LocalSet::new();
@@ -827,7 +840,7 @@ async fn compaction_during_tool_call_corrupts_history() {
                 handle_compaction_child(&mut ctrl, &compaction_req, "Summary of conversation so far");
             }
 
-            // 3. After CompactionComplete is applied, trigger a model call so
+            // 3. After the compaction is applied, trigger a model call so
             //    we can inspect the history.
             running
                 .send_user_text(ThreadId::from_ref("t1"), "what happened?")
@@ -888,7 +901,7 @@ async fn compaction_does_not_retrigger_after_applied() {
             ctrl.finish_with_usage(high_usage());
 
             // 2. The compaction child asks for a summary; close it. This sends
-            //    CompactionComplete to the parent driver, which is still alive
+            //    its close report to the parent driver, which is still alive
             //    waiting on the tc-1 tool result.
             let compaction_req = ctrl.next_request().await;
             assert!(is_compaction_req(&compaction_req));
@@ -926,6 +939,239 @@ async fn compaction_does_not_retrigger_after_applied() {
                 ctrl.try_next_request().is_none(),
                 "no further model requests should be made after compaction is applied"
             );
+        })
+        .await;
+}
+
+/// Reasoning generated while a compaction is in flight — after the
+/// compaction thread was spawned, before its summary is applied — lands past
+/// the cutoff, so it survives compaction, but it was produced under the old
+/// prefix: once the compaction is applied, it must not be sent to the model
+/// again (the provider would reject its signature).
+#[tokio::test(flavor = "current_thread")]
+async fn reasoning_from_while_compaction_was_in_flight_is_not_replayed() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (running, mut rx, mut ctrl, _conv) =
+                start_system(vec![Box::new(AsyncTool)], Some(small_context_entry()));
+            let signatures = |req: &infinity_provider_protocol::CompletionRequest| -> Vec<String> {
+                req.chat_history
+                    .iter()
+                    .flat_map(|m| match m {
+                        infinity_provider_protocol::message::Message::Assistant { content } => {
+                            content.clone()
+                        }
+                        _ => vec![],
+                    })
+                    .filter_map(|c| match c {
+                        infinity_provider_protocol::message::AssistantContent::Reasoning(r) => {
+                            r.first_signature().map(str::to_owned)
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+
+            // 1. High usage with a pending async call triggers compaction;
+            //    the compaction thread is spawned at a cutoff before tc-1.
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "do something")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_tool_call("tc-1", "async_tool", serde_json::json!({}));
+            ctrl.finish_with_usage(high_usage());
+
+            // 2. While the compaction thread runs (its first round ends
+            //    without closing), the parent processes tc-1's result and
+            //    reasons under the still-uncompacted view.
+            running
+                .send(
+                    tool_result_input("t1", "tc-1", "tool execution result").0,
+                    "res-1",
+                )
+                .await;
+            let mut compaction_child = None;
+            let mut parent_round_done = false;
+            while compaction_child.is_none() || !parent_round_done {
+                let req = ctrl.next_request().await;
+                if is_compaction_req(&req) {
+                    compaction_child = Some(find_compaction_child_id(&req));
+                    ctrl.send_text("still summarizing");
+                    ctrl.finish();
+                } else {
+                    ctrl.send_chunk(StreamChunk::Reasoning(
+                        infinity_provider_protocol::message::Reasoning::new_with_signature(
+                            "thinking while compaction is in flight",
+                            Some("sig-in-flight".to_owned()),
+                        ),
+                    ));
+                    ctrl.send_tool_call("tc-2", "async_tool", serde_json::json!({}));
+                    ctrl.finish();
+                    parent_round_done = true;
+                }
+            }
+
+            // 3. The compaction thread closes; the parent applies it.
+            let child_id = compaction_child.expect("compaction thread spawned");
+            running
+                .send_user_text(ThreadId::from_ref(&child_id), "finish up")
+                .await;
+            let req = ctrl.next_request().await;
+            handle_compaction_child(&mut ctrl, &req, "summary of the work so far");
+            loop {
+                if let Evt::E(AgentEvent::CompactionApplied) = next_evt(&mut rx).await {
+                    break;
+                }
+            }
+
+            // 4. The next request is headed by the summary and still has the
+            //    tail (tc-2), but not the reasoning bound to the old prefix.
+            running
+                .send(
+                    tool_result_input("t1", "tc-2", "second tool result").0,
+                    "res-2",
+                )
+                .await;
+            let req = ctrl.next_request().await;
+            let history = serde_json::to_string(&req.chat_history).expect("serialize history");
+            assert!(history.contains("summary of the work so far"), "{history}");
+            assert!(history.contains("tc-2"), "the tail is kept: {history}");
+            assert!(
+                signatures(&req).is_empty(),
+                "stale reasoning replayed: {:?}",
+                signatures(&req)
+            );
+            ctrl.send_text("done");
+            ctrl.finish();
+        })
+        .await;
+}
+
+/// Snapshot of what a compacted thread persists — the formats that must stay
+/// stable across upgrades: the recorded system prompt, reasoning stamped
+/// with the watermark it was generated under (uncompacted before the
+/// compaction, compacted after), and the compaction entry carrying its
+/// summary and system prompt snapshot.
+#[tokio::test(flavor = "current_thread")]
+async fn persisted_log_after_compaction() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (mut running, mut rx, mut ctrl, conv) =
+                start_system(vec![Box::new(AsyncTool)], Some(small_context_entry()));
+            let reasoning = |text: &str, sig: &str| {
+                StreamChunk::Reasoning(
+                    infinity_provider_protocol::message::Reasoning::new_with_signature(
+                        text,
+                        Some(sig.to_owned()),
+                    ),
+                )
+            };
+
+            // Reasoning under the uncompacted view, then high usage with a
+            // pending async call: auto-compaction triggers and is applied.
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "do something")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_chunk(reasoning("thinking before compaction", "sig-before"));
+            ctrl.send_tool_call("tc-1", "async_tool", serde_json::json!({}));
+            ctrl.finish_with_usage(high_usage());
+            let compaction_req = ctrl.next_request().await;
+            assert!(is_compaction_req(&compaction_req));
+            handle_compaction_child(&mut ctrl, &compaction_req, "summary of the work so far");
+            loop {
+                if let Evt::E(AgentEvent::CompactionApplied) = next_evt(&mut rx).await {
+                    break;
+                }
+            }
+
+            // Reasoning under the compacted view.
+            running
+                .send(
+                    tool_result_input("t1", "tc-1", "tool execution result").0,
+                    "res-1",
+                )
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_chunk(reasoning("thinking after compaction", "sig-after"));
+            ctrl.send_text("done");
+            ctrl.finish();
+            wait_idle(&mut running).await;
+
+            let messages: Vec<_> = conv
+                .thread_messages(ThreadId::from_ref("t1"))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(message, _)| message)
+                .collect();
+            let compactions = conv.thread_compaction_summaries(ThreadId::from_ref("t1"));
+            insta::assert_json_snapshot!(
+                "persisted_log_after_compaction",
+                serde_json::json!({ "messages": messages, "compactions": compactions }),
+                {
+                    ".messages[].text" => "[system prompt]",
+                    ".compactions[].system_prompt" => "[system prompt]",
+                }
+            );
+        })
+        .await;
+}
+
+/// Regression test for two bugs from moving compaction onto the compaction
+/// thread's close report (formerly a separate `CompactionComplete` input):
+///
+/// * the report must not be deferred behind the thread's pending tool call —
+///   it is bookkeeping, not an event for the model, and later inputs must see
+///   the compacted view;
+/// * once applied, auto-compaction must be re-armed for the same (still
+///   running) driver — it was only reset by `CompactionComplete`, so the
+///   thread never auto-compacted again.
+#[tokio::test(flavor = "current_thread")]
+async fn auto_compaction_rearms_after_compaction_is_applied() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (running, mut rx, mut ctrl, _conv) =
+                start_system(vec![Box::new(AsyncTool)], Some(small_context_entry()));
+
+            // 1. High usage with a pending async call (keeps the driver alive)
+            //    triggers a first compaction, which is applied.
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "do something")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_tool_call("tc-1", "async_tool", serde_json::json!({}));
+            ctrl.finish_with_usage(high_usage());
+            let compaction_req = ctrl.next_request().await;
+            assert!(is_compaction_req(&compaction_req));
+            handle_compaction_child(&mut ctrl, &compaction_req, "first summary");
+            loop {
+                if let Evt::E(AgentEvent::CompactionApplied) = next_evt(&mut rx).await {
+                    break;
+                }
+            }
+
+            // 2. The next round reports fresh high usage (again with a pending
+            //    call, so it is the same driver): a second compaction must
+            //    trigger.
+            running
+                .send(
+                    tool_result_input("t1", "tc-1", "tool execution result").0,
+                    "res-1",
+                )
+                .await;
+            let req = ctrl.next_request().await;
+            assert!(!is_compaction_req(&req));
+            ctrl.send_tool_call("tc-2", "async_tool", serde_json::json!({}));
+            ctrl.finish_with_usage(high_usage());
+            let second =
+                tokio::time::timeout(std::time::Duration::from_secs(5), ctrl.next_request())
+                    .await
+                    .expect("a second compaction should be triggered");
+            assert!(is_compaction_req(&second), "expected a compaction request");
+            handle_compaction_child(&mut ctrl, &second, "second summary");
         })
         .await;
 }
@@ -1135,6 +1381,14 @@ async fn compaction_inside_child_thread_does_not_panic() {
             );
 
             // ── After compaction applies, inspect the child's history ──
+            // The compaction thread's close report reaches the child
+            // asynchronously; wait until the child has applied it.
+            loop {
+                if let Evt::E(AgentEvent::CompactionApplied) = next_evt(&mut _rx).await {
+                    break;
+                }
+            }
+
             running
                 .send_user_text(
                     ThreadId::from_ref(&child_thread_id),
@@ -1306,7 +1560,7 @@ async fn oversized_tool_result_never_wedges_the_thread() {
                 .expect("a later user input must reach the model (no permanent hang)");
             let history = format!("{:?}", req4.chat_history);
             assert!(
-                history.contains(crate::event_processor::TOOL_CALL_INTERRUPTED_TEXT),
+                history.contains(crate::message::TOOL_CALL_INTERRUPTED_TEXT),
                 "the call must stay answered (settled as interrupted); history: {history}"
             );
             assert!(
@@ -1329,8 +1583,8 @@ async fn oversized_tool_result_never_wedges_the_thread() {
 /// Reboot recovery: a session dies while a tool result was still
 /// unvalidated, so the durable store ends on the unanswered tool *call*.
 /// When a fresh session boots from that store and user input arrives, the
-/// stranded call must be settled with a synthetic "interrupted" result and
-/// the thread must keep working.
+/// stranded call must be settled with an interrupt (rendered to the model
+/// as an "interrupted" result) and the thread must keep working.
 #[tokio::test(flavor = "current_thread")]
 async fn rebooted_session_settles_persisted_unanswered_tool_call() {
     let local = tokio::task::LocalSet::new();
@@ -1401,10 +1655,12 @@ async fn rebooted_session_settles_persisted_unanswered_tool_call() {
             assert_eq!(texts, vec!["back online"]);
             wait_idle(&mut running2).await;
 
-            // Everything from the recovered round is validated + persisted.
+            // Everything from the recovered round is validated + persisted;
+            // the call is settled by an interrupt entry, not a fake result.
             let stored = persisted(&conv, "t1");
             assert!(
-                stored.contains("Tool call interrupted by user")
+                stored.contains("(Interrupt, None)")
+                    && !stored.contains("Tool call interrupted by user")
                     && stored.contains("hello again")
                     && stored.contains("back online"),
                 "recovered round must persist; store: {stored}"
@@ -1571,6 +1827,63 @@ async fn fresh_context_spawn_has_no_parent_history() {
                 history_json.contains("FRESH context"),
                 "fresh child gets the fresh-context preamble: {history_json}"
             );
+            ctrl.send_text("child done");
+            ctrl.finish();
+        })
+        .await;
+}
+
+/// A fresh-context child runs under its tree's frozen system prompt, not the
+/// currently configured one: its view excludes the parent's record of the
+/// prompt, so `spawn_thread` seeds it — ahead of the seeded spawn call, which
+/// must stay the child's `history.last()` for the spawn result to attach.
+#[tokio::test(flavor = "current_thread")]
+async fn fresh_context_child_keeps_the_trees_frozen_system_prompt() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (running, mut _rx, mut ctrl, conv) = start_system(vec![], None);
+            // The tree was started under an older prompt than the one now
+            // configured.
+            crate::traits::ConversationStore::append_messages(
+                &conv,
+                ThreadId::from_ref("root"),
+                vec![(
+                    crate::message::InfinityMessage::SystemPrompt {
+                        text: "frozen root prompt".to_owned(),
+                    },
+                    None,
+                )],
+            )
+            .await
+            .expect("record root prompt");
+
+            running
+                .send_user_text(ThreadId::from_ref("root"), "spawn a fresh child")
+                .await;
+            let root_req = ctrl.next_request().await;
+            assert_eq!(root_req.preamble.as_deref(), Some("frozen root prompt"));
+            ctrl.send_tool_call(
+                "tc-spawn-fresh",
+                "spawn_thread",
+                serde_json::json!({
+                    "instructions": "do fresh work",
+                    "child_of": ["root"],
+                    "fresh_context": true
+                }),
+            );
+            ctrl.finish();
+            let _parent_followup = ctrl.next_request().await;
+            ctrl.send_text("ok, spawned");
+            ctrl.finish();
+
+            // The child's first request: the tree's prompt, and the spawn
+            // result attached to the spawn call (its instructions are there).
+            let child_req = ctrl.next_request().await;
+            assert_eq!(child_req.preamble.as_deref(), Some("frozen root prompt"));
+            let history_json =
+                serde_json::to_string(&child_req.chat_history).expect("serialize history");
+            assert!(history_json.contains("do fresh work"), "{history_json}");
             ctrl.send_text("child done");
             ctrl.finish();
         })
