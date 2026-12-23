@@ -396,6 +396,8 @@ pub struct HarnessOptions {
     pub context_window: usize,
     pub initial_sessions: HashMap<infinity_protocol::ThreadRef, SessionInfo>,
     pub available_models: Vec<ModelInfo>,
+    /// The daemon's favorite models at startup.
+    pub favorites: Vec<infinity_protocol::ModelRef>,
     /// Remotes known at startup (with their model lists).
     pub remotes: Vec<infinity_protocol::RemoteInfo>,
     pub initial_message: Option<String>,
@@ -425,6 +427,7 @@ impl Default for HarnessOptions {
                     context_window: 32_000,
                 },
             ],
+            favorites: Vec::new(),
             remotes: Vec::new(),
             initial_message: None,
         }
@@ -438,6 +441,7 @@ pub struct TuiHarness {
     pub display_tx: mpsc::UnboundedSender<DisplayItem>,
     pub session_tx: mpsc::UnboundedSender<SessionChanged>,
     pub model_switched_tx: mpsc::UnboundedSender<terminal::ModelSwitched>,
+    pub favorites_updated_tx: mpsc::UnboundedSender<terminal::FavoritesUpdated>,
     pub sessions_updated_tx:
         mpsc::UnboundedSender<HashMap<infinity_protocol::ThreadRef, SessionInfo>>,
     pub remotes_updated_tx: mpsc::UnboundedSender<Vec<infinity_protocol::RemoteInfo>>,
@@ -445,6 +449,8 @@ pub struct TuiHarness {
     pub input_rx: mpsc::UnboundedReceiver<String>,
     pub load_session_rx: mpsc::UnboundedReceiver<(Option<infinity_protocol::ThreadRef>, bool)>,
     pub model_switch_rx: mpsc::UnboundedReceiver<infinity_protocol::ModelRef>,
+    /// Favorites lists the UI asked the daemon to store.
+    pub favorites_rx: mpsc::UnboundedReceiver<Vec<infinity_protocol::ModelRef>>,
     pub soft_detach_rx: mpsc::UnboundedReceiver<()>,
     pub choice_answered_rx: mpsc::UnboundedReceiver<(infinity_protocol::ChoiceId, usize)>,
     pub handle: tokio::task::JoinHandle<Result<bool, BoxError>>,
@@ -512,6 +518,8 @@ impl TuiHarness {
         let (soft_detach_tx, soft_detach_rx) = mpsc::unbounded_channel();
         let (detach_result_tx, detach_result_rx) = mpsc::unbounded_channel();
         let (choice_answered_tx, choice_answered_rx) = mpsc::unbounded_channel();
+        let (favorites_tx, favorites_rx) = mpsc::unbounded_channel();
+        let (favorites_updated_tx, favorites_updated_rx) = mpsc::unbounded_channel();
 
         let handle = tokio::spawn(terminal::run(
             term,
@@ -525,6 +533,9 @@ impl TuiHarness {
             load_session_tx,
             model_switch_tx,
             opts.available_models,
+            opts.favorites,
+            favorites_tx,
+            favorites_updated_rx,
             opts.remotes,
             opts.initial_message,
             session_rx,
@@ -542,12 +553,14 @@ impl TuiHarness {
             display_tx,
             session_tx,
             model_switched_tx,
+            favorites_updated_tx,
             sessions_updated_tx,
             remotes_updated_tx,
             detach_result_tx,
             input_rx,
             load_session_rx,
             model_switch_rx,
+            favorites_rx,
             soft_detach_rx,
             choice_answered_rx,
             handle,

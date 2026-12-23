@@ -92,7 +92,7 @@ The trait is dyn-compatible: the backend-specific streaming response type is era
 
 ## The provider process transport
 
-The Infinity Code daemon runs each provider as a separate process, configured in `~/.infinity/providers.json` (see [Model Providers in the Infinity Code docs](/docs/infinity-code/model-providers) for installing and configuring them). The daemon aggregates the providers' models into one catalog, with the first model of the first configured provider as the default. These provider processes are served over a **Unix domain socket**. You will rarely need the details, since `infinity_provider_protocol::remote` provides both sides of the transport, but they matter when packaging a provider as an installable crate.
+The Infinity Code daemon runs each provider as a separate process, configured in `~/.infinity/providers.json` (see [Model Providers in the Infinity Code docs](/docs/infinity-code/model-providers) for installing and configuring them). The daemon aggregates the providers' models into one catalog, with the user's first favorite model (or else the first model of the first configured provider) as the default. These provider processes are served over a **Unix domain socket**. You will rarely need the details, since `infinity_provider_protocol::remote` provides both sides of the transport, but they matter when packaging a provider as an installable crate.
 
 A provider binary does three things:
 

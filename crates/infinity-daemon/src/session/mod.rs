@@ -9,7 +9,7 @@ use infinity_agent_core::system::local::{
     ChannelSender, SubscribeHandle, ThreadLifecycleEvent, ThreadLifecycleState,
 };
 use infinity_agent_core::traits::{ConversationStore, InputSender, StateStore};
-use infinity_protocol::{DaemonMessage, ModelRef, SessionInfo};
+use infinity_protocol::{DaemonMessage, ModelRef, RemoteName, SessionInfo};
 use tokio::sync::mpsc;
 
 use crate::config;
@@ -116,10 +116,11 @@ impl SessionManager {
     pub async fn new(state_dir: PathBuf, callback_url: String) -> Result<Self, BoxError> {
         // Spawn the model providers configured in `~/.infinity/providers.json`
         // (each runs as a separate process serving a Unix socket) and register
-        // them. Provider ids are the config keys; the first model of the
-        // first provider is the global default. Providers that fail to start
-        // are skipped and reported to clients; startup fails only if no
-        // provider offers any model.
+        // them. Provider ids are the config keys; the first available
+        // favorite model (else the first model of the first provider) is the
+        // global default. Providers that fail to start are skipped and
+        // reported to clients; startup fails only if no provider offers any
+        // model.
         let providers_config = models::load_providers_config(&config::providers_config_path()?)?;
         let models::SpawnedProviders {
             providers,
@@ -171,6 +172,12 @@ impl SessionManager {
         let catalog = Arc::new(ModelCatalog::new(providers, provider_failures).await?);
 
         std::fs::create_dir_all(&state_dir).ok();
+        // A corrupt favorites file must not keep the daemon from starting;
+        // the favorites then live in memory only (the file is left intact).
+        let favorites_path = state_dir.join("favorite_models.json");
+        if let Err(e) = catalog.load_favorites(favorites_path) {
+            tracing::error!("failed to load favorite models: {e}");
+        }
         let sessions_path = state_dir.join("sessions.json");
         let (change_tx, mut change_rx) = mpsc::unbounded_channel::<ThreadId>();
         let change_tx_for_conv = change_tx.clone();
@@ -185,7 +192,7 @@ impl SessionManager {
         std::fs::create_dir_all(&threads_dir).ok();
         let mut conversation_store = PersistentConversationStore::new_with_dir(
             &threads_dir,
-            catalog.default_ref().clone(),
+            catalog.default_ref(),
             id_source.clone(),
         );
         conversation_store.set_change_tx(change_tx_for_conv);
@@ -632,6 +639,41 @@ impl SessionManager {
             let _ = requester.send(msg);
         }
         Ok(())
+    }
+
+    /// Replace the ordered favorite models, persist them, and broadcast
+    /// [`DaemonMessage::FavoriteModelsUpdated`] (with the resulting default
+    /// model for new sessions) to every connected client.
+    pub fn set_favorite_models(&self, favorite_models: Vec<ModelRef>) -> Result<(), BoxError> {
+        let favorite_models = self.catalog.set_favorites(favorite_models)?;
+        self.broadcast(self.favorite_models_updated(favorite_models));
+        Ok(())
+    }
+
+    /// A [`DaemonMessage::FavoriteModelsUpdated`] for the current state.
+    fn favorite_models_updated(&self, favorite_models: Vec<ModelRef>) -> DaemonMessage {
+        let default = self.catalog.default_ref();
+        let entry = self.catalog.default_entry();
+        DaemonMessage::FavoriteModelsUpdated {
+            favorite_models,
+            default_model_name: entry.display_name.clone(),
+            default_context_window: entry.context_window,
+            provider_name: default.provider_id,
+        }
+    }
+
+    /// The model for a new session on remote `remote_name` when the client
+    /// did not pick one: the first favorite that the remote offers, or
+    /// `None` to let the remote daemon apply its own default.
+    pub fn remote_default_model(&self, remote_name: &RemoteName) -> Option<ModelRef> {
+        let remotes = self.remote_daemons.as_ref()?.remote_info_list();
+        let remote = remotes.iter().find(|r| &r.name == remote_name)?;
+        match &remote.status {
+            infinity_protocol::RemoteStatus::Connected {
+                available_models, ..
+            } => self.catalog.first_favorite_in(available_models),
+            _ => None,
+        }
     }
 
     /// List all sessions — active ones plus persisted ones from the cache.

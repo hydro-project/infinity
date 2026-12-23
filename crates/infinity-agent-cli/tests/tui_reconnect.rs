@@ -55,6 +55,7 @@ fn welcome(status: RemoteStatus) -> DaemonMessage {
         provider_name: "mock".to_owned(),
         remotes: remotes(status),
         failed_providers: Vec::new(),
+        favorite_models: Vec::new(),
     }
 }
 

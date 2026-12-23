@@ -1,0 +1,42 @@
+---
+source: crates/infinity-agent-cli/tests/tui_favorites_snapshots.rs
+expression: h.screen_with_bg()
+---
+┌────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│Infinity Agent CLI                                                              │
+│Type your messages below. /help for commands. Ctrl+C to exit.                   │
+│                                                                                │
+│                                                                                │
+│ f favorite · shift+↑↓ reorder ─────────────────────────────────────────────────│
+│ ★ mock       Delta                        1m ctx                               │
+│   mock       Alpha                      100k ctx                               │
+│   mock       Bravo                      200k ctx                               │
+│   mock       Charlie                     32k ctx                               │
+│   mock       Echo                         8k ctx                               │
+│                                                                                │
+│↑↓ navigate  enter select  esc cancel                   mock: Alpha · 0% context│
+└────────────────────────────────────────────────────────────────────────────────┘
+cursor: row=6 col=0 (hidden)
+bg:
+┌────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│################################################################################│
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+└────────────────────────────────────────────────────────────────────────────────┘

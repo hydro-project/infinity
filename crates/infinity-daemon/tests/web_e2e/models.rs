@@ -301,3 +301,385 @@ async fn model_dropdown_shows_failed_providers() -> Result<(), BoxError> {
         })
         .await
 }
+
+/// The rows of the model dropdown, in display order.
+async fn model_options(page: &playwright_rs::Page) -> playwright_rs::protocol::Locator {
+    page.locator("[data-testid='model-option']").await
+}
+
+/// The center of `locator`'s bounding box, in page coordinates.
+async fn center(locator: &playwright_rs::protocol::Locator) -> Result<(i32, i32), BoxError> {
+    let b = locator
+        .bounding_box()
+        .await?
+        .ok_or("element to drag has no bounding box")?;
+    Ok(((b.x + b.width / 2.0) as i32, (b.y + b.height / 2.0) as i32))
+}
+
+/// Press the mouse on the drag handle of model row `from` and move it to
+/// `to_y` (page coordinates) in small steps, leaving the button held so
+/// callers can inspect the drag preview before releasing it.
+async fn start_favorite_drag(
+    page: &playwright_rs::Page,
+    from: &playwright_rs::protocol::Locator,
+    to_y: i32,
+) -> Result<(), BoxError> {
+    let (x, y) = center(&from.get_by_test_id("model-drag-handle")).await?;
+    let mouse = page.mouse();
+    mouse.move_to(x, y, None).await?;
+    mouse.down(None).await?;
+    mouse
+        .move_to(
+            x,
+            to_y,
+            Some(
+                playwright_rs::protocol::MouseOptions::builder()
+                    .steps(8)
+                    .build(),
+            ),
+        )
+        .await?;
+    Ok(())
+}
+
+/// The y coordinate a quarter of the way into `row` (`above`) or three
+/// quarters (`!above`): dropping there places the dragged favorite before or
+/// after `row`.
+async fn drop_y(row: &playwright_rs::protocol::Locator, above: bool) -> Result<i32, BoxError> {
+    let b = row
+        .bounding_box()
+        .await?
+        .ok_or("drop target has no bounding box")?;
+    let frac = if above { 0.25 } else { 0.75 };
+    Ok((b.y + b.height * frac) as i32)
+}
+
+/// Favoriting a model moves it to the top of the dropdown and makes it the
+/// default for new sessions: before any session exists the pill switches to
+/// it, a new session's first request goes to its provider, and the choice
+/// survives a daemon restart (it is persisted by the daemon, not the page).
+#[tokio::test]
+async fn favorite_model_becomes_default_and_persists() -> Result<(), BoxError> {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (providers, _ctrl1, _ctrl2) = two_mock_providers();
+            let daemon = start_daemon_with_providers(providers).await?;
+            let harness = BrowserHarness::launch().await?;
+            let page = harness.open(daemon.port).await?;
+
+            let pill = page.get_by_test_id("model-pill").await;
+            expect(pill.clone())
+                .to_contain_text("mock: Mock Model")
+                .await?;
+
+            // ── Favorite the second model: it moves to the top ──
+            pill.hover(None).await?;
+            let options = model_options(&page).await;
+            expect(options.clone()).to_have_count(2).await?;
+            expect(options.nth(1))
+                .to_contain_text("Second Model")
+                .await?;
+            options
+                .nth(1)
+                .get_by_test_id("model-favorite-toggle")
+                .click(None)
+                .await?;
+            expect(options.first())
+                .to_contain_text("Second Model")
+                .await?;
+            expect(options.first())
+                .to_have_attribute("data-favorite", "true")
+                .await?;
+            expect(options.first().get_by_test_id("model-favorite-toggle"))
+                .to_have_attribute("aria-pressed", "true")
+                .await?;
+            expect(options.nth(1)).to_contain_text("Mock Model").await?;
+            expect(
+                page.locator("[data-testid='model-option'][data-favorite]")
+                    .await,
+            )
+            .to_have_count(1)
+            .await?;
+
+            // ── No session yet: the pill shows the new default ──
+            expect(pill.clone())
+                .to_contain_text("mock2: Second Model")
+                .await?;
+            expect(
+                page.locator("[data-testid='model-option'][data-selected]")
+                    .await,
+            )
+            .to_contain_text("Second Model")
+            .await?;
+
+            assert_screenshot(&page, "model-dropdown-favorite", &[]).await?;
+
+            // ── Restart the daemon on the same state: the favorite (and so
+            // the default) is restored for a freshly loaded client ──
+            page.mouse().move_to(0, 0, None).await?;
+            let (providers, _ctrl1, mut ctrl2) = two_mock_providers();
+            let daemon = daemon.restart(providers).await?;
+            let page = harness.open(daemon.port).await?;
+            let pill = page.get_by_test_id("model-pill").await;
+            expect(pill.clone())
+                .to_contain_text("mock2: Second Model")
+                .await?;
+            pill.hover(None).await?;
+            let options = model_options(&page).await;
+            expect(options.first())
+                .to_contain_text("Second Model")
+                .await?;
+            expect(options.first())
+                .to_have_attribute("data-favorite", "true")
+                .await?;
+            page.mouse().move_to(0, 0, None).await?;
+
+            // ── A new session (no explicit pick) runs on the favorite ──
+            create_session_via_picker(&page, &daemon.cwd.path().to_string_lossy()).await?;
+            send_chat_message(&page, "hello favorite").await?;
+            let req = next_request(&mut ctrl2).await?;
+            assert!(
+                history_json(&req).contains("hello favorite"),
+                "a new session's first request should reach the favorite model"
+            );
+            ctrl2.send_text("from the favorite");
+            ctrl2.finish();
+            expect(page.get_by_text("from the favorite", false).await)
+                .to_be_visible()
+                .await?;
+            expect(pill).to_contain_text("mock2: Second Model").await?;
+
+            harness.close().await?;
+            Ok(())
+        })
+        .await
+}
+
+/// Favorites can be reordered by dragging their handles: the rows reorder
+/// live while dragging, the drop commits the order, the first favorite is
+/// the default, and unfavoriting returns a model to its catalog position.
+/// Changes are broadcast, so a second client sees them too.
+#[tokio::test]
+async fn reorder_favorites() -> Result<(), BoxError> {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (providers, _ctrl1, _ctrl2) = two_mock_providers();
+            let daemon = start_daemon_with_providers(providers).await?;
+            let harness = BrowserHarness::launch().await?;
+            let page = harness.open(daemon.port).await?;
+            let other = harness.open(daemon.port).await?;
+
+            let pill = page.get_by_test_id("model-pill").await;
+            pill.hover(None).await?;
+            let options = model_options(&page).await;
+            expect(options.clone()).to_have_count(2).await?;
+
+            // ── Favorite both models, in catalog order ──
+            options
+                .first()
+                .get_by_test_id("model-favorite-toggle")
+                .click(None)
+                .await?;
+            options
+                .nth(1)
+                .get_by_test_id("model-favorite-toggle")
+                .click(None)
+                .await?;
+            expect(
+                page.locator("[data-testid='model-option'][data-favorite]")
+                    .await,
+            )
+            .to_have_count(2)
+            .await?;
+            expect(options.first())
+                .to_contain_text("Mock Model")
+                .await?;
+            // Only favorites get a drag handle.
+            expect(page.get_by_test_id("model-drag-handle").await)
+                .to_have_count(2)
+                .await?;
+            expect(pill.clone())
+                .to_contain_text("mock: Mock Model")
+                .await?;
+
+            // ── Drag the second favorite above the first ──
+            let target_y = drop_y(&options.first(), true).await?;
+            start_favorite_drag(&page, &options.nth(1), target_y).await?;
+            // Mid-drag: the rows already show the new order (with the
+            // dragged row highlighted), but nothing is committed yet.
+            expect(options.first())
+                .to_have_attribute("data-dragging", "true")
+                .await?;
+            expect(options.first())
+                .to_contain_text("Second Model")
+                .await?;
+            expect(pill.clone())
+                .to_contain_text("mock: Mock Model")
+                .await?;
+            assert_screenshot(&page, "model-dropdown-favorite-dragging", &[]).await?;
+            // Dropping commits the order: the moved favorite is the default.
+            page.mouse().up(None).await?;
+            expect(options.first())
+                .to_contain_text("Second Model")
+                .await?;
+            expect(options.nth(1)).to_contain_text("Mock Model").await?;
+            expect(pill.clone())
+                .to_contain_text("mock2: Second Model")
+                .await?;
+
+            assert_screenshot(&page, "model-dropdown-favorites-reordered", &[]).await?;
+
+            // ── The other client got the broadcast ──
+            let other_pill = other.get_by_test_id("model-pill").await;
+            expect(other_pill.clone())
+                .to_contain_text("mock2: Second Model")
+                .await?;
+            other_pill.hover(None).await?;
+            let other_options = model_options(&other).await;
+            expect(other_options.first())
+                .to_contain_text("Second Model")
+                .await?;
+            expect(other_options.nth(1))
+                .to_have_attribute("data-favorite", "true")
+                .await?;
+            other.mouse().move_to(0, 0, None).await?;
+
+            // ── Drag it back below the other, then unfavorite the first ──
+            // Re-hover: interacting with the other page may have closed this
+            // page's hover dropdown.
+            pill.hover(None).await?;
+            let target_y = drop_y(&options.nth(1), false).await?;
+            start_favorite_drag(&page, &options.first(), target_y).await?;
+            page.mouse().up(None).await?;
+            expect(options.first())
+                .to_contain_text("Mock Model")
+                .await?;
+            expect(pill.clone())
+                .to_contain_text("mock: Mock Model")
+                .await?;
+            options
+                .first()
+                .get_by_test_id("model-favorite-toggle")
+                .click(None)
+                .await?;
+            expect(options.first())
+                .to_contain_text("Second Model")
+                .await?;
+            expect(options.nth(1)).to_contain_text("Mock Model").await?;
+            expect(options.nth(1))
+                .not()
+                .to_have_attribute("data-favorite", "true")
+                .await?;
+            expect(pill).to_contain_text("mock2: Second Model").await?;
+
+            harness.close().await?;
+            Ok(())
+        })
+        .await
+}
+
+/// A provider offering many models (more than fit in the viewport). Only
+/// listed, never invoked.
+struct ManyModelsProvider(usize);
+
+#[async_trait::async_trait]
+impl ModelProvider for ManyModelsProvider {
+    async fn list_models(&self) -> Result<Vec<ModelEntry>, BoxError> {
+        Ok((1..=self.0)
+            .map(|i| ModelEntry {
+                model_id: format!("model-{i:02}"),
+                display_name: format!("Model {i:02}"),
+                context_window: 100_000 + i * 1_000,
+                max_output_tokens: None,
+                supports_image_input: false,
+            })
+            .collect())
+    }
+
+    async fn invoke_model(
+        &self,
+        _model_id: &str,
+        _request: infinity_provider_protocol::CompletionRequest,
+    ) -> Result<infinity_provider_protocol::ModelStream, infinity_provider_protocol::CompletionError>
+    {
+        Err(infinity_provider_protocol::CompletionError::ResponseError(
+            "bug: the many-models provider is never invoked".to_owned(),
+        ))
+    }
+}
+
+/// A model list taller than the page is constrained to the viewport and
+/// scrolls inside the dropdown, so every model stays reachable: the last one
+/// can be scrolled to, favorited (jumping to the top), and selected.
+#[tokio::test]
+async fn tall_model_list_scrolls_within_viewport() -> Result<(), BoxError> {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let daemon = start_daemon_with_providers(vec![(
+                "many".to_owned(),
+                Arc::new(ManyModelsProvider(40)) as Arc<dyn ModelProvider>,
+            )])
+            .await?;
+            let harness = BrowserHarness::launch().await?;
+            let page = harness.open(daemon.port).await?;
+
+            let pill = page.get_by_test_id("model-pill").await;
+            expect(pill.clone())
+                .to_contain_text("many: Model 01")
+                .await?;
+            pill.hover(None).await?;
+            let options = model_options(&page).await;
+            expect(options.clone()).to_have_count(40).await?;
+
+            // The dropdown ends inside the viewport (800px high)...
+            let dropdown = page.get_by_test_id("model-dropdown").await;
+            let bbox = dropdown
+                .bounding_box()
+                .await?
+                .ok_or("model dropdown should have a bounding box")?;
+            assert!(
+                bbox.y + bbox.height <= 800.0,
+                "dropdown should fit in the viewport, but ends at {}",
+                bbox.y + bbox.height
+            );
+            // ...and the list overflows it, so it scrolls.
+            let scrollable: bool = dropdown
+                .evaluate::<bool, ()>("(el) => el.scrollHeight > el.clientHeight", None)
+                .await?;
+            assert!(
+                scrollable,
+                "the long model list should scroll in the dropdown"
+            );
+
+            assert_screenshot(&page, "model-dropdown-tall-list", &[]).await?;
+
+            // ── Scroll to the last model and favorite it: it moves to the
+            // top and becomes the default ──
+            let last = options.last();
+            expect(last.clone()).to_contain_text("Model 40").await?;
+            last.scroll_into_view_if_needed().await?;
+            expect(last.clone()).to_be_visible().await?;
+            last.get_by_test_id("model-favorite-toggle")
+                .click(None)
+                .await?;
+            expect(options.first()).to_contain_text("Model 40").await?;
+            expect(pill.clone())
+                .to_contain_text("many: Model 40")
+                .await?;
+
+            // ── The (new) last model is reachable and selectable too ──
+            let last = options.last();
+            expect(last.clone()).to_contain_text("Model 39").await?;
+            last.get_by_test_id("model-option-select")
+                .click(None)
+                .await?;
+            expect(pill).to_contain_text("many: Model 39").await?;
+
+            harness.close().await?;
+            Ok(())
+        })
+        .await
+}

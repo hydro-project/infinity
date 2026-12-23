@@ -34,6 +34,12 @@
   gap: 8px;
   align-items: center;
 }
+/* While the model dropdown is open it must overlay the chat input (and any
+   other in-page content), so lift the bar above them. Kept low otherwise so
+   modal pickers cover the pills. */
+.topRight[data-menu-open] {
+  z-index: 150;
+}
 
 .infoPill {
   background: var(--glass-bg-opaque);
@@ -76,21 +82,22 @@
   display: flex;
   flex-direction: column;
   min-width: 280px;
+  /* Long model lists scroll inside the panel; the max-height is set inline
+     to the space left between the pill and the bottom of the viewport. */
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
+/* One model row: favorite toggle, the selectable model, reorder controls. */
 .modelOption {
   display: flex;
   align-items: center;
-  gap: 10px;
-  background: none;
-  border: none;
+  gap: 2px;
+  flex-shrink: 0;
   border-radius: 8px;
-  padding: 6px 10px;
   font-size: 12px;
   font-family: var(--font-sans);
   color: var(--text-dim);
-  cursor: pointer;
-  text-align: left;
   white-space: nowrap;
 }
 .modelOption:hover {
@@ -98,6 +105,88 @@
 }
 .modelOption[data-selected] {
   color: var(--text);
+}
+/* Separates the favorites from the remaining models. */
+.modelOption[data-divider-after] {
+  position: relative;
+  margin-bottom: 9px;
+}
+.modelOption[data-divider-after]::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: -5px;
+  border-bottom: 1px solid var(--glass-border);
+}
+
+.modelOptionSelect {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: none;
+  border: none;
+  padding: 6px 4px;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.modelOptionSelect:last-child {
+  padding-right: 10px;
+}
+
+.modelFavoriteToggle,
+.modelDragHandle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: none;
+  border: none;
+  border-radius: 6px;
+  padding: 4px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.modelFavoriteToggle {
+  margin-left: 4px;
+}
+.modelFavoriteToggle:hover,
+.modelDragHandle:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+.modelOption[data-favorite] .modelFavoriteToggle {
+  color: var(--accent);
+}
+.modelDragHandle {
+  cursor: grab;
+  /* Keep touch drags from scrolling the panel. */
+  touch-action: none;
+}
+/* While a favorite is dragged: grabbing cursor everywhere, no hover
+   highlight on the rows it passes, and the dragged row stands out. */
+.modelDropdownPanel[data-dragging],
+.modelDropdownPanel[data-dragging] .modelDragHandle {
+  cursor: grabbing;
+}
+.modelDropdownPanel[data-dragging] .modelOption:hover {
+  background: none;
+}
+.modelDropdownPanel[data-dragging] .modelOption[data-dragging] {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+/* Fixed width so rows line up whether or not they show a drag handle. */
+.modelReorder {
+  display: flex;
+  width: 22px;
+  margin-right: 4px;
+  justify-content: flex-end;
 }
 
 .modelOptionProvider {
@@ -123,7 +212,9 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 6px 10px;
+  /* Left padding lines the provider id up with the model rows' (past their
+     favorite toggle: 4px margin + 21px button + 2px gap + 4px padding). */
+  padding: 6px 10px 6px 31px;
   font-size: 12px;
   font-family: var(--font-sans);
   cursor: default;

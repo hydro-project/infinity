@@ -3,11 +3,6 @@ source: crates/infinity-agent-cli/tests/tui_snapshots.rs
 expression: h.screen()
 ---
 ┌────────────────────────────────────────────────────────────────────────────────┐
-│Infinity Agent CLI                                                              │
-│Type your messages below. /help for commands. Ctrl+C to exit.                   │
-│                                                                                │
-│╭───────────────────────────────────────────────────────╮                       │
-││                                                       │                       │
 ││  Slash Commands                                       │                       │
 ││    /help, /h          Show this help                  │                       │
 ││    /quit, /q          Exit                            │                       │
@@ -26,6 +21,11 @@ expression: h.screen()
 ││    Ctrl+S             Stop agent                      │                       │
 ││    Ctrl+H             Show this help                  │                       │
 ││    Enter              Send message                    │                       │
+││                                                       │                       │
+││  Model Picker                                         │                       │
+││    f                  Toggle favorite                 │                       │
+││    Shift+Up / Down    Reorder favorites               │                       │
+││    (the first favorite is the default)                │                       │
 ││                                                       │                       │
 ││  Editing                                              │                       │
 ││    Alt+Enter/Ctrl+J   Insert newline                  │                       │

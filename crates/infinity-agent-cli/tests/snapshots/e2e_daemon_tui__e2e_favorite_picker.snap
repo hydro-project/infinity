@@ -1,0 +1,27 @@
+---
+source: crates/infinity-agent-cli/tests/e2e_daemon_tui.rs
+expression: h.screen()
+---
+┌────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│                                                                                │
+│Infinity Agent CLI                                                              │
+│Type your messages below. /help for commands. Ctrl+C to exit.                   │
+│                                                                                │
+│                                                                                │
+│ f favorite · shift+↑↓ reorder ─────────────────────────────────────────────────│
+│ ★ mock2      Second Model               200k ctx                               │
+│   mock       Mock Model                 100k ctx                               │
+│                                                                                │
+│↑↓ navigate  enter select  esc cancel           mock2: Second Model · 0% context│
+└────────────────────────────────────────────────────────────────────────────────┘
+cursor: row=13 col=0 (hidden)

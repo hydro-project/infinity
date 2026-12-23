@@ -44,11 +44,20 @@ Providers live in `~/.infinity/providers.json`, a JSON object mapping provider i
 - **`command`**: the command (argv) the daemon runs to start the provider. Bare names are looked up on `PATH`; absolute paths are used as-is.
 - **`crate_name`**, **`git`**, **`path`** *(optional)*: installation source, recorded by `infinity provider install` and used by `infinity provider update`. A `crate_name` without `git` or `path` is installed from crates.io. Hand-written entries without `crate_name` still work; they just can't be auto-updated.
 
-**Order matters**: providers are registered in the order they appear in the file, and the first model of the first provider is the default model for new sessions. You can edit the file by hand. The daemon reads it at startup, so run `infinity daemon restart` after changes.
+**Order matters**: providers are registered in the order they appear in the file, and the first model of the first provider is the default model for new sessions (unless you have [favorite models](#favorite-models)). You can edit the file by hand. The daemon reads it at startup, so run `infinity daemon restart` after changes.
 
 ## Switching models
 
-The model picker (`/model` or `Ctrl+M` in the TUI) lists every model from every configured provider. Each thread remembers its own selection; if a selected model disappears from the configuration, the thread falls back to the default model with a warning.
+The model picker (`/model` or `Ctrl+M` in the TUI, or hovering the model pill in the web UI) lists every model from every configured provider. Each thread remembers its own selection; if a selected model disappears from the configuration, the thread falls back to the default model with a warning.
+
+### Favorite models
+
+Favorite models are listed first in the model picker, in an order you choose, and the **first favorite is the default model for new sessions**. Favorites that are currently unavailable (e.g. their provider failed to start) are skipped.
+
+- **TUI**: in the model picker, press `f` to toggle the highlighted model as a favorite, and `Shift+↑`/`Shift+↓` (or `Alt+↑`/`Alt+↓`) to move a favorite up or down.
+- **Web UI**: click the star next to a model to toggle it, and drag a favorite by its handle to reorder it.
+
+The daemon stores favorites in `~/.infinity/favorite_models.json` and shares them with every connected client. They also apply to the model lists of [remotes](./configuring-remotes.md): a new session on a remote uses the first favorite that the remote offers.
 
 ## Updating
 

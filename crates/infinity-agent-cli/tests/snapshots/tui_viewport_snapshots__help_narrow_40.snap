@@ -43,10 +43,15 @@ expression: h.screen_with_scrollback()
 ~ │    Ctrl+N             New session    │
 ~ │    Ctrl+L             Load session   │
 ~ │    Ctrl+M             Switch model   │
+~ │    Ctrl+S             Stop agent     │
+~ │    Ctrl+H             Show this help │
+~ │    Enter              Send message   │
+~ │                                      │
+~ │  Model Picker                        │
 ┌────────────────────────────────────────┐
-││    Ctrl+S             Stop agent     ││
-││    Ctrl+H             Show this help ││
-││    Enter              Send message   ││
+││    f                  Toggle favorite││
+││    Shift+Up / Down    Reorder favorit││
+││    (the first favorite is the default││
 ││                                      ││
 ││  Editing                             ││
 ││    Alt+Enter/Ctrl+J   Insert newline ││

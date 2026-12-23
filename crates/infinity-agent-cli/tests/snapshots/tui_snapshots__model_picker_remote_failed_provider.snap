@@ -18,9 +18,9 @@ expression: screen
 │✦ Provider 'bedrock' on remote 'devbox' is unavailable: failed to list models: c│
 │redentials expired                                                              │
 │                                                                                │
-│────────────────────────────────────────────────────────────────────────────────│
-│ remote-prov Remote Large               200k ctx                                │
-│ remote-prov Remote Small                 8k ctx                                │
+│ f favorite · shift+↑↓ reorder ─────────────────────────────────────────────────│
+│   remote-prov Remote Large               200k ctx                              │
+│   remote-prov Remote Small                 8k ctx                              │
 │                                                                                │
 │↑↓ navigate  enter select  esc cancel     remote-prov: Remote Large · 0% context│
 └────────────────────────────────────────────────────────────────────────────────┘

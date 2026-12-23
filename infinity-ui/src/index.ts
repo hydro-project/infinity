@@ -48,6 +48,10 @@ export {
   remoteStatusLabel,
   remoteModels,
   remoteFailedProviders,
+  sameModel,
+  sortByFavorites,
+  toggleFavorite,
+  reorderFavorites,
 } from "./types";
 
 // Protocol helpers

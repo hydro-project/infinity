@@ -30,9 +30,9 @@ expression: h.screen_with_scrollback()
 │                                                  │
 │                                                  │
 │                                                  │
-│──────────────────────────────────────────────────│
-│ mock       Mock Model                 100k ctx   │
-│ mock       Mock Mini                   32k ctx   │
+│ f favorite · shift+↑↓ reorder ───────────────────│
+│   mock       Mock Model                 100k ctx │
+│   mock       Mock Mini                   32k ctx │
 │                                                  │
 │↑↓ navigate  enter…  mock: mock-model · 0% context│
 └──────────────────────────────────────────────────┘

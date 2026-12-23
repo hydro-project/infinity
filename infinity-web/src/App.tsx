@@ -18,6 +18,10 @@ import {
   remoteFailedProviders,
   remoteOfThread,
   remoteStatusKind,
+  sameModel,
+  sortByFavorites,
+  toggleFavorite,
+  reorderFavorites,
 } from "infinity-ui";
 import type {
   ClientMessage,
@@ -52,6 +56,47 @@ function resolveTheme(t: Theme): "light" | "dark" {
     : "dark";
 }
 
+/** Outlined (or filled, when `filled`) star for the favorite toggle. */
+function StarIcon({ filled }: { filled: boolean }) {
+  return (
+    <svg
+      width="13"
+      height="13"
+      viewBox="0 0 24 24"
+      fill={filled ? "currentColor" : "none"}
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2" />
+    </svg>
+  );
+}
+
+/** Six-dot grip marking a favorite's drag handle. */
+function GripIcon() {
+  return (
+    <svg
+      width="12"
+      height="12"
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      aria-hidden="true"
+    >
+      {[6, 12, 18].map((y) => (
+        <g key={y}>
+          <circle cx="9" cy={y} r="1.8" />
+          <circle cx="15" cy={y} r="1.8" />
+        </g>
+      ))}
+    </svg>
+  );
+}
+
+/** Space kept free below the model dropdown, in px. */
+const DROPDOWN_BOTTOM_MARGIN = 12;
+
 /** Compact context-window size for the model dropdown, e.g. `100k ctx`. */
 function formatContextSize(cw: number): string {
   return cw >= 1_000_000
@@ -85,6 +130,23 @@ export function App() {
   const [modelName, setModelName] = useState("");
   const [providerName, setProviderName] = useState("");
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  // Ordered favorite models (persisted by the daemon). May include models
+  // that are not currently available; those are simply not shown.
+  const [favorites, setFavorites] = useState<ModelRef[]>([]);
+  const favoritesRef = useRef<ModelRef[]>([]);
+  // Height available to the model dropdown below the pill, so long model
+  // lists scroll inside the viewport instead of overflowing the page.
+  const [modelMenuMaxHeight, setModelMenuMaxHeight] = useState<number | null>(
+    null,
+  );
+  const modelPillWrapRef = useRef<HTMLDivElement>(null);
+  const modelPanelRef = useRef<HTMLDivElement>(null);
+  // An in-progress drag of a favorite: the dragged model and the live
+  // (previewed) order of the displayed favorites. Committed on release.
+  const [favoriteDrag, setFavoriteDrag] = useState<{
+    model: ModelRef;
+    order: ModelRef[];
+  } | null>(null);
   const [contextWindow, setContextWindow] = useState(0);
   const [totalTokens, setTotalTokens] = useState(0);
   const [spinner, setSpinner] = useState<SpinnerState | null>(null);
@@ -257,9 +319,12 @@ export function App() {
               provider_name: string;
               remotes: RemoteInfo[];
               failed_providers?: ProviderFailure[];
+              favorite_models?: ModelRef[];
             }>(m);
             setSessions(p.sessions);
             setModels(p.available_models);
+            favoritesRef.current = p.favorite_models ?? [];
+            setFavorites(favoritesRef.current);
             setFailedProviders(p.failed_providers ?? []);
             setModelName(p.default_model_name);
             setProviderName(p.provider_name);
@@ -271,6 +336,25 @@ export function App() {
             const target = connectTargetRef.current;
             if (target) {
               sendConnect(target.sessionId, target.threadId);
+            }
+            break;
+          }
+          case "FavoriteModelsUpdated": {
+            const p = msgPayload<{
+              favorite_models: ModelRef[];
+              default_model_name: string;
+              default_context_window: number;
+              provider_name: string;
+            }>(m);
+            favoritesRef.current = p.favorite_models;
+            setFavorites(p.favorite_models);
+            // Before a session exists, the pill shows the model the next
+            // session will use: the new default, unless the user explicitly
+            // picked one.
+            if (!sessionRef.current && !pendingModelRef.current) {
+              setModelName(p.default_model_name);
+              setProviderName(p.provider_name);
+              setContextWindow(p.default_context_window);
             }
             break;
           }
@@ -845,6 +929,101 @@ export function App() {
     const remote = remotes.find((r) => r.name === currentHost);
     return remote ? remoteModels(remote.status) : [];
   })();
+  // Favorites first (in the user's order), then the rest in catalog order.
+  const sortedModels = sortByFavorites(currentModels, favorites);
+  const isFavorite = (m: ModelRef) => favorites.some((f) => sameModel(f, m));
+  const visibleFavoriteCount = sortedModels.filter(isFavorite).length;
+  // While dragging, the favorites are shown in the previewed order.
+  const displayedModels = favoriteDrag
+    ? [
+        ...favoriteDrag.order.flatMap(
+          (f) => sortedModels.find((m) => sameModel(m, f)) ?? [],
+        ),
+        ...sortedModels.slice(visibleFavoriteCount),
+      ]
+    : sortedModels;
+
+  const updateFavorites = useCallback(
+    (next: ModelRef[]) => {
+      // Optimistic: the daemon persists the list and broadcasts
+      // FavoriteModelsUpdated (with the resulting default) to every client.
+      favoritesRef.current = next;
+      setFavorites(next);
+      send({ SetFavoriteModels: { favorite_models: next } });
+    },
+    [send],
+  );
+  const handleToggleFavorite = useCallback(
+    (m: ModelRef) => updateFavorites(toggleFavorite(favoritesRef.current, m)),
+    [updateFavorites],
+  );
+
+  // Drag-to-reorder favorites. The handle captures the pointer, so the
+  // drag keeps tracking (and the hover dropdown stays open) even when the
+  // pointer strays outside the panel.
+  const handleDragStart = (e: React.PointerEvent, m: ModelRef) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setFavoriteDrag({
+      model: m,
+      order: sortedModels.slice(0, visibleFavoriteCount),
+    });
+  };
+  const handleDragMove = (e: React.PointerEvent) => {
+    if (!favoriteDrag) return;
+    const panel = modelPanelRef.current;
+    if (!panel) return;
+    // The dragged favorite goes after every other favorite row whose
+    // midpoint is above the pointer.
+    const others = Array.from(
+      panel.querySelectorAll<HTMLElement>(
+        "[data-favorite]:not([data-dragging])",
+      ),
+    );
+    const index = others.filter((row) => {
+      const r = row.getBoundingClientRect();
+      return r.top + r.height / 2 < e.clientY;
+    }).length;
+    const rest = favoriteDrag.order.filter(
+      (f) => !sameModel(f, favoriteDrag.model),
+    );
+    const order = [
+      ...rest.slice(0, index),
+      favoriteDrag.model,
+      ...rest.slice(index),
+    ];
+    if (order.some((f, i) => !sameModel(f, favoriteDrag.order[i]))) {
+      setFavoriteDrag({ ...favoriteDrag, order });
+    }
+  };
+  const handleDragEnd = () => {
+    if (!favoriteDrag) return;
+    const before = sortedModels.slice(0, visibleFavoriteCount);
+    if (favoriteDrag.order.some((f, i) => !sameModel(f, before[i]))) {
+      updateFavorites(
+        reorderFavorites(favoritesRef.current, favoriteDrag.order),
+      );
+    }
+    setFavoriteDrag(null);
+  };
+
+  // Fit the open dropdown between the pill and the bottom of the viewport.
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    const measure = () => {
+      const wrap = modelPillWrapRef.current;
+      if (!wrap) return;
+      const bottom = wrap.getBoundingClientRect().bottom;
+      setModelMenuMaxHeight(
+        Math.max(0, window.innerHeight - bottom - DROPDOWN_BOTTOM_MARGIN),
+      );
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [modelMenuOpen]);
+
   const currentFailedProviders: ProviderFailure[] = (() => {
     if (!currentHost) return failedProviders;
     const remote = remotes.find((r) => r.name === currentHost);
@@ -1035,7 +1214,7 @@ export function App() {
         onWidthChange={setSidebarWidth}
         onDragStateChange={handleSidebarDragState}
       />
-      <div className={css.topRight}>
+      <div className={css.topRight} data-menu-open={modelMenuOpen || undefined}>
         {chatAsTab && (
           <button
             className={css.archivePill}
@@ -1071,6 +1250,7 @@ export function App() {
           </button>
         )}
         <div
+          ref={modelPillWrapRef}
           className={css.modelPillWrap}
           onMouseEnter={() => setModelMenuOpen(true)}
           onMouseLeave={() => setModelMenuOpen(false)}
@@ -1084,32 +1264,98 @@ export function App() {
           {modelMenuOpen &&
             (currentModels.length > 0 || currentFailedProviders.length > 0) && (
               <div className={css.modelDropdown}>
-                <div className={css.modelDropdownPanel}>
-                  {currentModels.map((m) => {
+                <div
+                  ref={modelPanelRef}
+                  className={css.modelDropdownPanel}
+                  data-testid="model-dropdown"
+                  data-dragging={favoriteDrag ? true : undefined}
+                  style={
+                    modelMenuMaxHeight !== null
+                      ? { maxHeight: modelMenuMaxHeight }
+                      : undefined
+                  }
+                >
+                  {displayedModels.map((m, i) => {
                     const selected =
                       m.provider_id === providerName &&
                       m.display_name === modelName;
+                    const favorite = i < visibleFavoriteCount;
+                    const dragging =
+                      favoriteDrag !== null && sameModel(favoriteDrag.model, m);
                     return (
-                      <button
+                      <div
                         key={`${m.provider_id}/${m.model_id}`}
                         className={css.modelOption}
                         data-testid="model-option"
                         data-selected={selected || undefined}
-                        onClick={() => handleModelSelect(m)}
+                        data-favorite={favorite || undefined}
+                        data-dragging={dragging || undefined}
+                        data-divider-after={
+                          (favorite &&
+                            i === visibleFavoriteCount - 1 &&
+                            i < displayedModels.length - 1) ||
+                          undefined
+                        }
                       >
-                        <span className={css.modelOptionProvider}>
-                          {m.provider_id}
-                        </span>
-                        <span className={css.modelOptionName}>
-                          {m.display_name}
-                        </span>
-                        <span className={css.modelOptionCtx}>
-                          {formatContextSize(m.context_window)}
-                        </span>
-                        <span className={css.modelOptionCheck}>
-                          {selected ? "\u2713" : ""}
-                        </span>
-                      </button>
+                        <button
+                          className={css.modelFavoriteToggle}
+                          data-testid="model-favorite-toggle"
+                          aria-label={
+                            favorite
+                              ? `Unfavorite ${m.display_name}`
+                              : `Favorite ${m.display_name}`
+                          }
+                          aria-pressed={favorite}
+                          title={
+                            favorite
+                              ? "Remove from favorites"
+                              : "Add to favorites (the first favorite is the default for new sessions)"
+                          }
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleToggleFavorite(m);
+                          }}
+                        >
+                          <StarIcon filled={favorite} />
+                        </button>
+                        <button
+                          className={css.modelOptionSelect}
+                          data-testid="model-option-select"
+                          onClick={() => handleModelSelect(m)}
+                        >
+                          <span className={css.modelOptionProvider}>
+                            {m.provider_id}
+                          </span>
+                          <span className={css.modelOptionName}>
+                            {m.display_name}
+                          </span>
+                          <span className={css.modelOptionCtx}>
+                            {formatContextSize(m.context_window)}
+                          </span>
+                          <span className={css.modelOptionCheck}>
+                            {selected ? "\u2713" : ""}
+                          </span>
+                        </button>
+                        {visibleFavoriteCount > 1 && (
+                          <span className={css.modelReorder}>
+                            {favorite && (
+                              <span
+                                className={css.modelDragHandle}
+                                data-testid="model-drag-handle"
+                                role="button"
+                                aria-label={`Drag to reorder ${m.display_name}`}
+                                title="Drag to reorder (the first favorite is the default for new sessions)"
+                                onPointerDown={(e) => handleDragStart(e, m)}
+                                onPointerMove={handleDragMove}
+                                onPointerUp={handleDragEnd}
+                                onPointerCancel={() => setFavoriteDrag(null)}
+                              >
+                                <GripIcon />
+                              </span>
+                            )}
+                          </span>
+                        )}
+                      </div>
                     );
                   })}
                   {currentFailedProviders.map((f) => (

@@ -19,7 +19,22 @@ pub(crate) struct TestDaemon {
     pub(crate) port: u16,
     /// Working directory for sessions created through the UI.
     pub(crate) cwd: tempfile::TempDir,
-    _state_dir: tempfile::TempDir,
+    state_dir: tempfile::TempDir,
+    /// The HTTP/WS listener task; aborted by [`TestDaemon::restart`].
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl TestDaemon {
+    /// Stop serving and boot a fresh daemon on the same state directory (and
+    /// session cwd) with `providers`, as if the daemon process restarted.
+    /// The new daemon listens on a new port. Must run inside a `LocalSet`.
+    pub(crate) async fn restart(
+        self,
+        providers: Vec<(String, Arc<dyn ModelProvider>)>,
+    ) -> Result<TestDaemon, BoxError> {
+        self.server.abort();
+        serve_on(self.state_dir, self.cwd, providers, vec![], vec![]).await
+    }
 }
 
 /// Boot the daemon parts (session manager with a mock provider, RAP callback
@@ -63,20 +78,37 @@ pub(crate) async fn start_daemon_with_remotes(
     provider_failures: Vec<infinity_protocol::ProviderFailure>,
     remotes: Vec<infinity_daemon::remote::RemoteConfig>,
 ) -> Result<TestDaemon, BoxError> {
-    let state_dir = tempfile::tempdir()?;
-    let cwd = tempfile::tempdir()?;
+    serve_on(
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+        providers,
+        provider_failures,
+        remotes,
+    )
+    .await
+}
+
+/// Boot the daemon parts on the given state directory and session cwd.
+async fn serve_on(
+    state_dir: tempfile::TempDir,
+    cwd: tempfile::TempDir,
+    providers: Vec<(String, Arc<dyn ModelProvider>)>,
+    provider_failures: Vec<infinity_protocol::ProviderFailure>,
+    remotes: Vec<infinity_daemon::remote::RemoteConfig>,
+) -> Result<TestDaemon, BoxError> {
     let manager = build_manager(state_dir.path(), providers, provider_failures).await?;
     manager.lock().await.init_remotes(remotes);
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
-    tokio::task::spawn_local(ws_handler::serve(listener, manager.clone()));
+    let server = tokio::task::spawn_local(ws_handler::serve(listener, manager.clone()));
 
     Ok(TestDaemon {
         manager,
         port,
         cwd,
-        _state_dir: state_dir,
+        state_dir,
+        server,
     })
 }
 

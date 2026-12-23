@@ -189,7 +189,7 @@ impl RemoteDaemons {
                             tracing::error!("Failed to parse DaemonMessage from remote: {}", String::from_utf8_lossy(&bytes));
                             break;
                         };
-                        if matches!(dm, DaemonMessage::Welcome { .. } | DaemonMessage::SessionsUpdated { .. } | DaemonMessage::RemotesUpdated { .. }) {
+                        if matches!(dm, DaemonMessage::Welcome { .. } | DaemonMessage::SessionsUpdated { .. } | DaemonMessage::RemotesUpdated { .. } | DaemonMessage::FavoriteModelsUpdated { .. }) {
                             continue;
                         }
                         if daemon_tx.send(dm).is_err() {

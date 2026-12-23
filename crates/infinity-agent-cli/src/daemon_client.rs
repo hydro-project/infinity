@@ -114,6 +114,7 @@ fn daemon_msg_to_display(msg: DaemonMessage) -> Option<(Option<ThreadRef>, Displ
         | DaemonMessage::Welcome { .. }
         | DaemonMessage::Replay { .. }
         | DaemonMessage::SessionsUpdated { .. }
+        | DaemonMessage::FavoriteModelsUpdated { .. }
         | DaemonMessage::ModelSwitched { .. }
         | DaemonMessage::DisconnectNotIdle
         | DaemonMessage::DetachedIdle
@@ -635,6 +636,7 @@ where
         provider_name,
         remotes,
         failed_providers,
+        favorite_models,
     ) = match welcome {
         DaemonMessage::Welcome {
             default_model_name,
@@ -644,6 +646,7 @@ where
             provider_name,
             remotes,
             failed_providers,
+            favorite_models,
         } => (
             default_model_name,
             default_context_window,
@@ -652,6 +655,7 @@ where
             provider_name,
             remotes,
             failed_providers,
+            favorite_models,
         ),
         DaemonMessage::Error { text, .. } => return Err(text.into()),
         _ => return Err("expected Welcome from daemon".into()),
@@ -672,6 +676,9 @@ where
     let (detach_result_tx, detach_result_rx) = mpsc::unbounded_channel::<DetachResult>();
     let (choice_answered_tx, choice_answered_rx) =
         mpsc::unbounded_channel::<(infinity_protocol::ChoiceId, usize)>();
+    let (favorites_tx, favorites_rx) = mpsc::unbounded_channel::<Vec<ModelRef>>();
+    let (favorites_updated_tx, favorites_updated_rx) =
+        mpsc::unbounded_channel::<crate::terminal::FavoritesUpdated>();
 
     if let Some(info) = startup_info {
         let _ = display_tx.send((None, DisplayEvent::Info(info)));
@@ -730,6 +737,9 @@ where
         load_session_tx,
         model_switch_tx,
         available_models,
+        favorite_models,
+        favorites_tx,
+        favorites_updated_rx,
         remotes,
         initial_message,
         session_rx,
@@ -761,6 +771,8 @@ where
         let mut soft_detach_rx = soft_detach_rx;
         let detach_result_tx = detach_result_tx;
         let mut choice_answered_rx = choice_answered_rx;
+        let mut favorites_rx = favorites_rx;
+        let favorites_updated_tx = favorites_updated_tx;
 
         loop {
             tokio::select! {
@@ -771,11 +783,25 @@ where
                         break;
                     };
                     match msg {
-                        DaemonMessage::Welcome { sessions, remotes, .. } => {
+                        DaemonMessage::Welcome {
+                            sessions,
+                            remotes,
+                            favorite_models,
+                            default_model_name,
+                            default_context_window,
+                            provider_name,
+                            ..
+                        } => {
                             // The connection to the daemon was re-established
                             // (e.g. the daemon closed it after losing a remote
                             // session): refresh state and re-attach.
                             let _ = sessions_updated_tx.send(sessions);
+                            let _ = favorites_updated_tx.send(crate::terminal::FavoritesUpdated {
+                                favorite_models,
+                                default_model_name,
+                                default_provider_id: provider_name,
+                                default_context_window,
+                            });
                             let _ = remotes_updated_tx.send(remotes.clone());
                             reconnect.remotes = remotes;
                             if let Some(target) = reconnect.target.clone() {
@@ -820,6 +846,19 @@ where
                         }
                         DaemonMessage::SessionsUpdated { sessions } => {
                             let _ = sessions_updated_tx.send(sessions);
+                        }
+                        DaemonMessage::FavoriteModelsUpdated {
+                            favorite_models,
+                            default_model_name,
+                            default_context_window,
+                            provider_name,
+                        } => {
+                            let _ = favorites_updated_tx.send(crate::terminal::FavoritesUpdated {
+                                favorite_models,
+                                default_model_name,
+                                default_provider_id: provider_name,
+                                default_context_window,
+                            });
                         }
                         DaemonMessage::RemotesUpdated { remotes } => {
                             let _ = remotes_updated_tx.send(remotes.clone());
@@ -893,6 +932,11 @@ where
                             thread_id: sid.clone(), model,
                         });
                     }
+                }
+
+                favorites = favorites_rx.recv() => {
+                    let Some(favorite_models) = favorites else { break };
+                    let _ = to_daemon.send(ClientMessage::SetFavoriteModels { favorite_models });
                 }
 
                 answered = choice_answered_rx.recv() => {
