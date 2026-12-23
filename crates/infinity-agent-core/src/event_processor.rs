@@ -84,9 +84,12 @@ pub enum PrepareResult {
 pub enum CompletionAction {
     /// Model produced text and is done (no tool call).
     Done(FinalResponse),
-    /// Model wants to execute a tool call. Under the RAP protocol tools are
-    /// fire-and-forget: the agent loop stops after dispatching the call and
-    /// the result arrives as a new input message later.
+    /// Model wants to execute a tool call. Tools are fire-and-forget: the
+    /// agent loop stops after dispatching the call and the result arrives as
+    /// a new input message later — whether the tool runs on a remote RAP
+    /// server or completes locally in microseconds. Tools that must not be
+    /// interrupted before that result lands say so via
+    /// [`Tool::is_uninterruptible`].
     ExecuteToolCall {
         tool_name: String,
         tool_args: serde_json::Value,
@@ -102,20 +105,12 @@ pub enum CompletionEvent {
     TextChunk(String),
     /// The terminal event — what to do next.
     Action(CompletionAction),
-    /// A tool call that was synchronously processed.
-    SyncToolCall {
-        tool_name: String,
-        tool_args: serde_json::Value,
-        display_as: Option<String>,
-    },
     /// The model has started thinking (reasoning).
     ThinkingStart,
     /// The model has stopped thinking (reasoning).
     ThinkingEnd,
     /// A chunk of thinking/reasoning text from the model.
     ThinkingChunk(String),
-    /// A synchronous tool result.
-    SyncToolResult(ToolResult),
     /// Some piece of information to log to the user.
     Info(String),
 }
@@ -1749,10 +1744,6 @@ pub fn configured_system_prompt(extra_system_prompt: Option<&str>) -> String {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "completion orchestration requires many parameters"
-)]
 pub fn run_completion<'a: 'b, 'b, P, C, S, M>(
     provider: &'a P,
     model_id: &'a str,
@@ -1761,10 +1752,10 @@ pub fn run_completion<'a: 'b, 'b, P, C, S, M>(
     // before the model is invoked.
     supports_image_input: bool,
     history: &'a HistoryManager<C, S>,
-    tool_names: &'a HashSet<String>,
     tools: &'a [ToolDefinition],
+    // Consulted for display scripts only; dispatch is the caller's job (see
+    // `execute_action`).
     tool_registry: &'a HashMap<String, &'a dyn Tool<M>>,
-    tool_context: &'a ToolContext<M>,
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> impl futures_util::Stream<Item = Result<CompletionEvent, BoxError>> + 'b
 where
@@ -1878,7 +1869,6 @@ where
             };
 
             let mut has_emitted_tool_call = false;
-            let mut should_loop_back = false;
 
             loop {
                 // Race between LLM output and cancellation signal.
@@ -2070,90 +2060,22 @@ where
                             has_emitted_tool_call = true;
                             // A tool call ends the turn: commit the buffered
                             // assistant content (any preceding text/reasoning
-                            // plus this tool call) so it is in `history` before
-                            // the tool-result `handle_content` calls below match
-                            // on `history.last()`, and so an async tool call is
-                            // persisted by the caller's `sync()` before its
-                            // result arrives on a later turn.
+                            // plus this tool call) so the call is persisted by
+                            // the caller's `sync()` before its result can
+                            // arrive on a later turn.
                             history.flush_turn();
-                            if call.function.name == "receive_event__injected" {
-                                let tool_result = InfinityMessage::ToolResult {
-                                    result: ToolResult {
-                                        id: call.id.clone(),
-                                        call_id: call.call_id.clone(),
-                                        content: vec![ToolResultContent::Text(infinity_provider_protocol::message::Text {
-                                            text: format!("Error: you cannot directly invoke {}, invocations will automatically be injected when events arrive.", call.function.name),
-                                        })],
-                                    },
-                                    display_segments: None,
-                                };
-                                history.handle_content(tool_result)?;
-                                should_loop_back = true;
-                                continue;
-                            } else if !tool_names.contains(call.function.name.as_str()) {
-                                // Unknown tool — inject error and retry the whole completion
-                                tracing::warn!("Unknown tool '{}' called, injecting error and retrying", call.function.name);
-                                let tool_result = InfinityMessage::ToolResult {
-                                    result: ToolResult {
-                                        id: call.id.clone(),
-                                        call_id: call.call_id.clone(),
-                                        content: vec![ToolResultContent::Text(infinity_provider_protocol::message::Text {
-                                            text: format!("Error: tool '{}' does not exist", call.function.name),
-                                        })],
-                                    },
-                                    display_segments: None,
-                                };
-                                history.handle_content(tool_result)?;
-                                should_loop_back = true;
-                                continue;
-                            }
 
-                            // Check for synchronous execution — if the tool provides
-                            // synchronous results, inject into history immediately and
-                            // continue the completion loop instead of returning. This
-                            // prevents race conditions where a concurrent event makes
-                            // the tool call appear cancelled.
-                            let tool = tool_registry.get(call.function.name.as_str()).expect("bug: tool not found in registry after call");
-                            if tool.supports_sync() {
-                                history.sync().await?; // we must sync the history so that thread spawning uses the correct state
-
-                                // The call being executed is the (unanswered)
-                                // history tail, so the safe spawn point cuts
-                                // right before it — `spawn_thread` spawns the
-                                // child there and seeds the child's own store
-                                // with a copy of the call.
-                                let sync_context = ToolContext {
-                                    safe_spawn_point: Some(history.safe_spawn_point()),
-                                    ..tool_context.clone()
-                                };
-                                let res = tool.execute_synchronous(
-                                    &call.function.arguments,
-                                    ToolCallId::from_ref(&call.id),
-                                    call.call_id.as_deref().map(ProviderCallId::from_ref),
-                                    &sync_context,
-                                ).await.expect("bug: synchronous tool execution failed");
-
-                                yield CompletionEvent::SyncToolCall {
-                                    tool_name: call.function.name.clone(),
-                                    tool_args: call.function.arguments.clone(),
-                                    display_as: tool_display_as,
-                                };
-                                yield CompletionEvent::SyncToolResult(res.clone());
-
-                                history.handle_content(InfinityMessage::ToolResult {
-                                    result: res,
-                                    display_segments: None,
-                                })?;
-                                should_loop_back = true;
-                            } else {
-                                yield CompletionEvent::Action(CompletionAction::ExecuteToolCall {
-                                    tool_name: call.function.name.clone(),
-                                    tool_args: call.function.arguments.clone(),
-                                    tool_call_id: ToolCallId::from(call.id.clone()),
-                                    call_id: call.call_id.clone().map(ProviderCallId::from),
-                                    display_as: tool_display_as,
-                                });
-                            }
+                            // Every call — known or not — is dispatched by the
+                            // caller after the commit barrier; the result,
+                            // including an error for an unknown tool, comes
+                            // back through the input queue like any other.
+                            yield CompletionEvent::Action(CompletionAction::ExecuteToolCall {
+                                tool_name: call.function.name.clone(),
+                                tool_args: call.function.arguments.clone(),
+                                tool_call_id: ToolCallId::from(call.id.clone()),
+                                call_id: call.call_id.clone().map(ProviderCallId::from),
+                                display_as: tool_display_as,
+                            });
                         }
                         StreamChunk::ToolCallDelta { content, .. } => {
                             match content {
@@ -2187,12 +2109,7 @@ where
                             // Turn complete
                             history.flush_turn();
                             yield CompletionEvent::Action(CompletionAction::Done(r));
-
-                            if should_loop_back {
-                                continue 'outer;
-                            } else {
-                                return;
-                            }
+                            return;
                         }
                     }
                 }
@@ -2223,9 +2140,24 @@ where
             call_id,
             display_as: _,
         } => {
-            let tool = tool_registry
-                .get(&tool_name)
-                .expect("tool must exist after run_completion");
+            let Some(tool) = tool_registry.get(&tool_name) else {
+                // The model called a tool it does not have: a hallucinated
+                // name, or the synthetic `receive_event__injected` the
+                // runtime uses to inject events. Answer the call with an
+                // error result through the usual path so the next round can
+                // recover — one extra completion rather than a stuck
+                // conversation. Not a runtime failure, so not an error.
+                let text = if tool_name == "receive_event__injected" {
+                    format!(
+                        "you cannot directly invoke {tool_name}, invocations will automatically be injected when events arrive."
+                    )
+                } else {
+                    format!("tool '{tool_name}' does not exist")
+                };
+                tracing::warn!("Unknown tool '{tool_name}' called, answering with an error result");
+                return crate::tools::send_tool_error(tool_context, &tool_call_id, call_id, text)
+                    .await;
+            };
             tool.execute(tool_args, tool_call_id, call_id, tool_context)
                 .await?;
         }
@@ -2275,11 +2207,6 @@ where
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::collapsible_if,
-    clippy::type_complexity,
-    reason = "test readability"
-)]
 mod tests {
     use super::*;
     use crate::message::{
@@ -2293,8 +2220,6 @@ mod tests {
         AssistantContent, Message, ToolCall, ToolFunction, ToolResult, ToolResultContent,
         UserContent,
     };
-    use std::collections::HashSet;
-
     // ── No-op InputSender ──
 
     #[derive(Clone)]
@@ -3515,24 +3440,11 @@ mod tests {
     use infinity_provider_protocol::ToolDefinition;
     use rap_protocol::ThreadId;
 
-    fn tool_context() -> ToolContext<StubSender> {
-        ToolContext {
-            message_sender: StubSender,
-            group_id: "thread-1".into(),
-            callback_url: String::new(),
-            user_id: None,
-            thread_stack: vec!["thread-1".into()],
-            safe_spawn_point: None,
-            system_prompt: "test system prompt".to_owned(),
-        }
-    }
-
     fn no_tools() -> (
-        HashSet<String>,
         Vec<ToolDefinition>,
         HashMap<String, &'static dyn Tool<StubSender>>,
     ) {
-        (HashSet::new(), vec![], HashMap::new())
+        (vec![], HashMap::new())
     }
 
     // ── Tests ──
@@ -3551,8 +3463,7 @@ mod tests {
                     }],
                 )
                 .await;
-                let (tool_names, tool_defs, tool_registry) = no_tools();
-                let ctx = tool_context();
+                let (tool_defs, tool_registry) = no_tools();
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 // Spawn the stream consumer
@@ -3562,10 +3473,8 @@ mod tests {
                         "mock",
                         false,
                         &hm,
-                        &tool_names,
                         &tool_defs,
                         &tool_registry,
-                        &ctx,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3610,8 +3519,7 @@ mod tests {
                     }],
                 )
                 .await;
-                let (tool_names, tool_defs, tool_registry) = no_tools();
-                let ctx = tool_context();
+                let (tool_defs, tool_registry) = no_tools();
                 let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
@@ -3620,10 +3528,8 @@ mod tests {
                         "mock",
                         false,
                         &hm,
-                        &tool_names,
                         &tool_defs,
                         &tool_registry,
-                        &ctx,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -3657,12 +3563,53 @@ mod tests {
             .await;
     }
 
+    /// Run one completion over `hm` against a mock model that answers with a
+    /// single tool call, and return the terminal action.
+    async fn completion_ending_in_tool_call(
+        hm: &HistoryManager<InMemoryConversationStore, InMemoryStateStore>,
+        tool_name: &str,
+    ) -> CompletionAction {
+        let (provider, mut ctrl) = mock_provider();
+        let (tool_defs, tool_registry) = no_tools();
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let stream = run_completion(
+            &provider,
+            "mock",
+            false,
+            hm,
+            &tool_defs,
+            &tool_registry,
+            cancel_rx,
+        );
+        tokio::pin!(stream);
+        let drive = async {
+            let mut action = None;
+            while let Some(ev) = stream.next().await {
+                if let CompletionEvent::Action(a @ CompletionAction::ExecuteToolCall { .. }) =
+                    ev.expect("receive stream event")
+                {
+                    action = Some(a);
+                }
+            }
+            action.expect("a tool call action")
+        };
+        let respond = async {
+            let _req = ctrl.next_request().await;
+            ctrl.send_tool_call("tc-1", tool_name, serde_json::json!({}));
+            ctrl.finish();
+        };
+        let (action, ()) = tokio::join!(drive, respond);
+        action
+    }
+
+    /// A call to a tool the thread does not have ends the round like any
+    /// other tool call; dispatching it answers the call with an error result
+    /// through the input queue, so the next round can recover.
     #[tokio::test(flavor = "current_thread")]
-    async fn unknown_tool_injects_error_and_retries() {
+    async fn unknown_tool_call_is_answered_with_error_result() {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let (provider, mut ctrl) = mock_provider();
                 let convo_store = InMemoryConversationStore::new();
                 let hm = make_history(
                     &convo_store,
@@ -3671,80 +3618,38 @@ mod tests {
                     }],
                 )
                 .await;
-                let (tool_names, tool_defs, tool_registry) = no_tools();
-                let ctx = tool_context();
-                let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                let action = completion_ending_in_tool_call(&hm, "nonexistent_tool").await;
+                assert!(
+                    matches!(&action, CompletionAction::ExecuteToolCall { tool_name, .. } if tool_name == "nonexistent_tool"),
+                    "the unknown call is handed to dispatch like any other"
+                );
+                assert!(
+                    matches!(hm.history.borrow().last(), Some(InfinityMessage::ToolCall { .. })),
+                    "the call is committed before dispatch"
+                );
 
-                let handle = tokio::task::spawn_local(async move {
-                    let stream = run_completion(
-                        &provider,
-                        "mock",
-                        false,
-                        &hm,
-                        &tool_names,
-                        &tool_defs,
-                        &tool_registry,
-                        &ctx,
-                        cancel_rx,
-                    );
-                    tokio::pin!(stream);
-                    let mut texts = Vec::new();
-                    let mut got_done = false;
-                    while let Some(ev) = stream.next().await {
-                        match ev.expect("receive stream event") {
-                            CompletionEvent::TextChunk(t) => texts.push(t),
-                            CompletionEvent::Action(CompletionAction::Done(_)) => {
-                                got_done = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                    (texts, got_done)
-                });
-
-                // Round 1: model calls unknown tool
-                let _req = ctrl.next_request().await;
-                ctrl.send_tool_call("tc-1", "nonexistent_tool", serde_json::json!({}));
-                ctrl.finish();
-
-                // Round 2: after error injection, model retries and returns text
-                let req2 = ctrl.next_request().await;
-                // The history should now contain the error tool result
-                let last_msg = req2
-                    .chat_history
-                    .into_iter()
-                    .last()
-                    .expect("bug: chat history is empty");
-                if let Message::User { content } = &last_msg {
-                    if let Some(UserContent::ToolResult(res)) = content.first() {
-                        if let Some(infinity_provider_protocol::message::ToolResultContent::Text(
-                            t,
-                        )) = res.content.first()
-                        {
-                            assert!(
-                                t.text.contains("does not exist"),
-                                "Expected error about nonexistent tool, got: {}",
-                                t.text
-                            );
-                        }
-                    }
-                }
-                ctrl.send_text("ok, done");
-                ctrl.finish();
-
-                let (texts, got_done) = handle.await.expect("await task handle");
-                assert_eq!(texts, vec!["ok, done"]);
-                assert!(got_done);
+                let (context, mut rx) = capturing_ctx("thread-1", vec!["thread-1".into()]);
+                let registry: HashMap<String, &dyn Tool<CapturingSender>> = HashMap::new();
+                execute_action(action, &registry, &context)
+                    .await
+                    .expect("an unknown tool is not a dispatch failure");
+                let (id, _, text) = captured_tool_result(&mut rx);
+                assert_eq!(id, "tc-1");
+                assert!(
+                    text.contains("does not exist"),
+                    "expected an error about the nonexistent tool, got: {text}"
+                );
             })
             .await;
     }
 
+    /// The synthetic `receive_event__injected` call cannot be invoked by the
+    /// model; it is answered with an explanatory error result.
     #[tokio::test(flavor = "current_thread")]
     async fn receive_event_injected_tool_rejected() {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
-                let (provider, mut ctrl) = mock_provider();
                 let convo_store = InMemoryConversationStore::new();
                 let hm = make_history(
                     &convo_store,
@@ -3753,181 +3658,18 @@ mod tests {
                     }],
                 )
                 .await;
-                let (tool_names, tool_defs, tool_registry) = no_tools();
-                let ctx = tool_context();
-                let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-
-                let handle = tokio::task::spawn_local(async move {
-                    let stream = run_completion(
-                        &provider,
-                        "mock",
-                        false,
-                        &hm,
-                        &tool_names,
-                        &tool_defs,
-                        &tool_registry,
-                        &ctx,
-                        cancel_rx,
-                    );
-                    tokio::pin!(stream);
-                    let mut got_done = false;
-                    while let Some(ev) = stream.next().await {
-                        if let Ok(CompletionEvent::Action(CompletionAction::Done(_))) = ev {
-                            got_done = true;
-                        }
-                    }
-                    got_done
-                });
-
-                // Round 1: model tries to call the injected-only tool
-                let _req = ctrl.next_request().await;
-                ctrl.send_tool_call("tc-1", "receive_event__injected", serde_json::json!({}));
-                ctrl.finish();
-
-                // Round 2: model should get error and retry
-                let _req2 = ctrl.next_request().await;
-                ctrl.send_text("understood");
-                ctrl.finish();
-
-                let got_done = handle.await.expect("await task handle");
-                assert!(got_done);
-            })
-            .await;
-    }
-
-    // ── Sync tool for testing ──
-
-    struct EchoSyncTool;
-
-    #[async_trait]
-    impl Tool<StubSender> for EchoSyncTool {
-        fn name(&self) -> &str {
-            "echo_sync"
-        }
-        fn description(&self) -> &str {
-            "echoes args"
-        }
-        fn parameters(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]})
-        }
-        async fn execute(
-            &self,
-            _: serde_json::Value,
-            _: ToolCallId,
-            _: Option<ProviderCallId>,
-            _: &ToolContext<StubSender>,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            Ok(())
-        }
-        fn supports_sync(&self) -> bool {
-            true
-        }
-        async fn execute_synchronous(
-            &self,
-            args: &serde_json::Value,
-            id: &ToolCallId<str>,
-            call_id: Option<&ProviderCallId<str>>,
-            _ctx: &ToolContext<StubSender>,
-        ) -> Option<ToolResult> {
-            let text = args["text"].as_str().unwrap_or("?");
-            Some(ToolResult {
-                id: id.as_str().to_owned(),
-                call_id: call_id.map(|c| c.as_str().to_owned()),
-                content: vec![ToolResultContent::Text(
-                    infinity_provider_protocol::message::Text {
-                        text: format!("echo: {}", text),
-                    },
-                )],
-            })
-        }
-    }
-
-    static ECHO_TOOL: EchoSyncTool = EchoSyncTool;
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn sync_tool_loops_back_without_new_stream() {
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async {
-                let (provider, mut ctrl) = mock_provider();
-                let convo_store = InMemoryConversationStore::new();
-                let hm = make_history(
-                    &convo_store,
-                    vec![Message::User {
-                        content: vec![UserContent::text("echo something")],
-                    }],
-                )
-                .await;
-
-                let mut tool_names = HashSet::new();
-                tool_names.insert("echo_sync".to_owned());
-                let tool_defs = vec![ToolDefinition {
-                    name: "echo_sync".into(),
-                    description: "echoes".into(),
-                    parameters: serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}}),
-                }];
-                let mut tool_registry: HashMap<String, &dyn Tool<StubSender>> = HashMap::new();
-                tool_registry.insert("echo_sync".into(), &ECHO_TOOL);
-                let ctx = tool_context();
-                let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-
-                let handle = tokio::task::spawn_local(async move {
-                    let stream = run_completion(
-                        &provider,
-                        "mock",
-                        false,
-                        &hm,
-                        &tool_names,
-                        &tool_defs,
-                        &tool_registry,
-                        &ctx,
-                        cancel_rx,
-                    );
-                    tokio::pin!(stream);
-                    let mut sync_calls = Vec::new();
-                    let mut sync_results = Vec::new();
-                    let mut texts = Vec::new();
-                    while let Some(ev) = stream.next().await {
-                        match ev.expect("receive stream event") {
-                            CompletionEvent::SyncToolCall { tool_name, .. } => sync_calls.push(tool_name),
-                            CompletionEvent::SyncToolResult(res) => {
-                                if let Some(ToolResultContent::Text(t)) = res.content.first() {
-                                    sync_results.push(t.text.clone());
-                                }
-                            }
-                            CompletionEvent::TextChunk(t) => texts.push(t),
-                            _ => {}
-                        }
-                    }
-                    (sync_calls, sync_results, texts)
-                });
-
-                // Round 1: model calls sync tool
-                let _req = ctrl.next_request().await;
-                ctrl.send_tool_call("tc-1", "echo_sync", serde_json::json!({"text": "hi"}));
-                ctrl.finish();
-
-                // Round 2: model sees the tool result in history and responds with text
-                let req2 = ctrl.next_request().await;
-                // Verify the tool result is in the history
-                let has_echo = req2.chat_history.into_iter().any(|m| {
-                    if let Message::User { content } = &m {
-                        if let Some(UserContent::ToolResult(res)) = content.first() {
-                            if let Some(ToolResultContent::Text(t)) = res.content.first() {
-                                return t.text.contains("echo: hi");
-                            }
-                        }
-                    }
-                    false
-                });
-                assert!(has_echo, "Tool result should be in history for round 2");
-                ctrl.send_text("done");
-                ctrl.finish();
-
-                let (sync_calls, sync_results, texts) = handle.await.expect("await task handle");
-                assert_eq!(sync_calls, vec!["echo_sync"]);
-                assert_eq!(sync_results, vec!["echo: hi"]);
-                assert_eq!(texts, vec!["done"]);
+                let action = completion_ending_in_tool_call(&hm, "receive_event__injected").await;
+                let (context, mut rx) = capturing_ctx("thread-1", vec!["thread-1".into()]);
+                let registry: HashMap<String, &dyn Tool<CapturingSender>> = HashMap::new();
+                execute_action(action, &registry, &context)
+                    .await
+                    .expect("not a dispatch failure");
+                let (id, _, text) = captured_tool_result(&mut rx);
+                assert_eq!(id, "tc-1");
+                assert!(
+                    text.contains("cannot directly invoke"),
+                    "expected the injected-only explanation, got: {text}"
+                );
             })
             .await;
     }
@@ -3991,8 +3733,7 @@ mod tests {
                 let (provider, mut ctrl) = mock_provider_with_image_support(true);
                 let convo_store = InMemoryConversationStore::new();
                 let hm = make_history(&convo_store, image_tool_result_history()).await;
-                let (tool_names, tool_defs, tool_registry) = no_tools();
-                let ctx = tool_context();
+                let (tool_defs, tool_registry) = no_tools();
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
                 let handle = tokio::task::spawn_local(async move {
                     let stream = run_completion(
@@ -4000,10 +3741,8 @@ mod tests {
                         "mock",
                         true,
                         &hm,
-                        &tool_names,
                         &tool_defs,
                         &tool_registry,
-                        &ctx,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4035,8 +3774,7 @@ mod tests {
                 let (provider, mut ctrl) = mock_provider();
                 let convo_store = InMemoryConversationStore::new();
                 let hm = make_history(&convo_store, image_tool_result_history()).await;
-                let (tool_names, tool_defs, tool_registry) = no_tools();
-                let ctx = tool_context();
+                let (tool_defs, tool_registry) = no_tools();
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
@@ -4045,10 +3783,8 @@ mod tests {
                         "mock",
                         false,
                         &hm,
-                        &tool_names,
                         &tool_defs,
                         &tool_registry,
-                        &ctx,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4090,8 +3826,7 @@ mod tests {
                     }],
                 )
                 .await;
-                let (tool_names, tool_defs, tool_registry) = no_tools();
-                let ctx = tool_context();
+                let (tool_defs, tool_registry) = no_tools();
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
@@ -4100,10 +3835,8 @@ mod tests {
                         "mock",
                         false,
                         &hm,
-                        &tool_names,
                         &tool_defs,
                         &tool_registry,
-                        &ctx,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4182,8 +3915,6 @@ mod tests {
                 }
                 static ASYNC_TOOL: AsyncTool = AsyncTool;
 
-                let mut tool_names = HashSet::new();
-                tool_names.insert("async_tool".to_owned());
                 let tool_defs = vec![ToolDefinition {
                     name: "async_tool".into(),
                     description: "async".into(),
@@ -4191,7 +3922,6 @@ mod tests {
                 }];
                 let mut tool_registry: HashMap<String, &dyn Tool<StubSender>> = HashMap::new();
                 tool_registry.insert("async_tool".into(), &ASYNC_TOOL);
-                let ctx = tool_context();
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
@@ -4200,10 +3930,8 @@ mod tests {
                         "mock",
                         false,
                         &hm,
-                        &tool_names,
                         &tool_defs,
                         &tool_registry,
-                        &ctx,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4281,8 +4009,6 @@ mod tests {
                 }
                 static ASYNC_TOOL2: AsyncTool = AsyncTool;
 
-                let mut tool_names = HashSet::new();
-                tool_names.insert("async_tool".to_owned());
                 let tool_defs = vec![ToolDefinition {
                     name: "async_tool".into(),
                     description: "async".into(),
@@ -4290,7 +4016,6 @@ mod tests {
                 }];
                 let mut tool_registry: HashMap<String, &dyn Tool<StubSender>> = HashMap::new();
                 tool_registry.insert("async_tool".into(), &ASYNC_TOOL2);
-                let ctx = tool_context();
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
@@ -4299,10 +4024,8 @@ mod tests {
                         "mock",
                         false,
                         &hm,
-                        &tool_names,
                         &tool_defs,
                         &tool_registry,
-                        &ctx,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4314,8 +4037,6 @@ mod tests {
                             CompletionEvent::ThinkingStart => "ThinkingStart",
                             CompletionEvent::ThinkingEnd => "ThinkingEnd",
                             CompletionEvent::ThinkingChunk(_) => "ThinkingChunk",
-                            CompletionEvent::SyncToolCall { .. } => "SyncToolCall",
-                            CompletionEvent::SyncToolResult(_) => "SyncToolResult",
                             CompletionEvent::Action(CompletionAction::ExecuteToolCall {
                                 ..
                             }) => "ExecuteToolCall",
@@ -4413,8 +4134,7 @@ mod tests {
                     }],
                 )
                 .await;
-                let (tool_names, tool_defs, tool_registry) = no_tools();
-                let ctx = tool_context();
+                let (tool_defs, tool_registry) = no_tools();
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
@@ -4423,10 +4143,8 @@ mod tests {
                         "mock",
                         false,
                         &hm,
-                        &tool_names,
                         &tool_defs,
                         &tool_registry,
-                        &ctx,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4475,8 +4193,7 @@ mod tests {
                     }],
                 )
                 .await;
-                let (tool_names, tool_defs, tool_registry) = no_tools();
-                let ctx = tool_context();
+                let (tool_defs, tool_registry) = no_tools();
                 let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
@@ -4485,10 +4202,8 @@ mod tests {
                         "mock",
                         false,
                         &hm,
-                        &tool_names,
                         &tool_defs,
                         &tool_registry,
-                        &ctx,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4545,8 +4260,7 @@ mod tests {
                     )
                     .await,
                 );
-                let (tool_names, tool_defs, tool_registry) = no_tools();
-                let ctx = tool_context();
+                let (tool_defs, tool_registry) = no_tools();
                 let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let hm_task = hm.clone();
@@ -4556,10 +4270,8 @@ mod tests {
                         "mock",
                         false,
                         &hm_task,
-                        &tool_names,
                         &tool_defs,
                         &tool_registry,
-                        &ctx,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4606,16 +4318,18 @@ mod tests {
             .await;
     }
 
-    /// Stream `reasoning` followed by a sync tool call in round 1, then a final
-    /// text in round 2. Returns the committed history after the run and the
-    /// round-2 request's `chat_history`.
-    async fn run_reasoning_before_sync_tool_call(
+    /// Stream `reasoning` followed by a tool call in round 1, fold the call's
+    /// result as the next input, and run a round 2 that returns a final text.
+    /// Returns the committed history after the run and the round-2 request's
+    /// `chat_history`.
+    async fn run_reasoning_before_tool_call(
         reasoning: infinity_provider_protocol::message::Reasoning,
     ) -> (Vec<InfinityMessage>, Vec<Message>) {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async move {
                 let (provider, mut ctrl) = mock_provider();
+                let provider = std::rc::Rc::new(provider);
                 let convo_store = InMemoryConversationStore::new();
                 let hm = std::rc::Rc::new(
                     make_history(
@@ -4627,49 +4341,80 @@ mod tests {
                     .await,
                 );
 
-                let mut tool_names = HashSet::new();
-                tool_names.insert("echo_sync".to_owned());
                 let tool_defs = vec![ToolDefinition {
-                    name: "echo_sync".into(),
+                    name: "echo".into(),
                     description: "echoes".into(),
                     parameters: serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}}),
                 }];
-                let mut tool_registry: HashMap<String, &dyn Tool<StubSender>> = HashMap::new();
-                tool_registry.insert("echo_sync".into(), &ECHO_TOOL);
-                let ctx = tool_context();
-                let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                let tool_registry: HashMap<String, &'static dyn Tool<StubSender>> = HashMap::new();
 
-                let hm_task = hm.clone();
-                let handle = tokio::task::spawn_local(async move {
-                    let stream = run_completion(
-                        &provider,
-                        "mock",
-                        false,
-                        &hm_task,
-                        &tool_names,
-                        &tool_defs,
-                        &tool_registry,
-                        &ctx,
-                        cancel_rx,
-                    );
-                    tokio::pin!(stream);
-                    while let Some(ev) = stream.next().await {
-                        ev.expect("receive stream event");
-                    }
-                });
+                type Hm = std::rc::Rc<HistoryManager<InMemoryConversationStore, InMemoryStateStore>>;
+                type Provider = std::rc::Rc<
+                    infinity_provider_protocol::SingleModelProvider<
+                        infinity_provider_protocol::mock::MockCompletionModel,
+                    >,
+                >;
+                let run_round = |hm: Hm,
+                                 tool_defs: Vec<ToolDefinition>,
+                                 tool_registry: HashMap<String, &'static dyn Tool<StubSender>>,
+                                 provider: Provider| {
+                    tokio::task::spawn_local(async move {
+                        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+                        let stream = run_completion(
+                            &*provider,
+                            "mock",
+                            false,
+                            &*hm,
+                            &tool_defs,
+                            &tool_registry,
+                            cancel_rx,
+                        );
+                        tokio::pin!(stream);
+                        while let Some(ev) = stream.next().await {
+                            ev.expect("receive stream event");
+                        }
+                    })
+                };
 
                 // Round 1: the reasoning block arrives before the tool call.
+                let handle = run_round(
+                    hm.clone(),
+                    tool_defs.clone(),
+                    tool_registry.clone(),
+                    provider.clone(),
+                );
                 let _req = ctrl.next_request().await;
                 ctrl.send_chunk(StreamChunk::Reasoning(reasoning));
-                ctrl.send_tool_call("tc-1", "echo_sync", serde_json::json!({"text": "hi"}));
+                ctrl.send_tool_call("tc-1", "echo", serde_json::json!({"text": "hi"}));
                 ctrl.finish();
+                handle.await.expect("await task handle");
+
+                // The call's result arrives as the next input.
+                hm.handle_input(
+                    InfinityMessage::ToolResult {
+                        result: ToolResult {
+                            id: "tc-1".to_owned(),
+                            call_id: None,
+                            content: vec![ToolResultContent::Text(
+                                infinity_provider_protocol::message::Text {
+                                    text: "echo: hi".to_owned(),
+                                },
+                            )],
+                        },
+                        display_segments: None,
+                    },
+                    "res-1".to_owned(),
+                )
+                .await
+                .expect("fold tool result");
 
                 // Round 2: capture the replayed history, then finish.
+                let handle = run_round(hm.clone(), tool_defs, tool_registry, provider);
                 let req2 = ctrl.next_request().await;
                 ctrl.send_text("done");
                 ctrl.finish();
-
                 handle.await.expect("await task handle");
+
                 let history = hm.history.borrow().clone();
                 (history, req2.chat_history.into_iter().collect())
             })
@@ -4714,7 +4459,7 @@ mod tests {
                 ),
             ],
         };
-        let (history, chat_history) = run_reasoning_before_sync_tool_call(reasoning.clone()).await;
+        let (history, chat_history) = run_reasoning_before_tool_call(reasoning.clone()).await;
         assert!(
             history_has_reasoning(&history, &reasoning),
             "encrypted reasoning must be committed to history, got: {history:?}"
@@ -4736,7 +4481,7 @@ mod tests {
                 },
             ],
         };
-        let (history, chat_history) = run_reasoning_before_sync_tool_call(reasoning.clone()).await;
+        let (history, chat_history) = run_reasoning_before_tool_call(reasoning.clone()).await;
         assert!(
             history_has_reasoning(&history, &reasoning),
             "redacted reasoning must be committed to history, got: {history:?}"
@@ -4753,7 +4498,7 @@ mod tests {
         // still dropped.
         let reasoning =
             infinity_provider_protocol::message::Reasoning::new_with_signature("unsigned", None);
-        let (history, chat_history) = run_reasoning_before_sync_tool_call(reasoning).await;
+        let (history, chat_history) = run_reasoning_before_tool_call(reasoning).await;
         assert!(
             !history.iter().any(|m| matches!(
                 m,
@@ -4779,81 +4524,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn multiple_sync_tool_calls_chain() {
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async {
-                // Model calls sync tool twice in sequence (two completion rounds), then responds.
-                let (provider, mut ctrl) = mock_provider();
-                let convo_store = InMemoryConversationStore::new();
-                let hm = make_history(
-                    &convo_store,
-                    vec![Message::User {
-                        content: vec![UserContent::text("echo twice")],
-                    }],
-                )
-                .await;
-
-                let mut tool_names = HashSet::new();
-                tool_names.insert("echo_sync".to_owned());
-                let tool_defs = vec![ToolDefinition {
-                    name: "echo_sync".into(),
-                    description: "echoes".into(),
-                    parameters: serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}}),
-                }];
-                let mut tool_registry: HashMap<String, &dyn Tool<StubSender>> = HashMap::new();
-                tool_registry.insert("echo_sync".into(), &ECHO_TOOL);
-                let ctx = tool_context();
-                let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-
-                let handle = tokio::task::spawn_local(async move {
-                    let stream = run_completion(
-                        &provider,
-                        "mock",
-                        false,
-                        &hm,
-                        &tool_names,
-                        &tool_defs,
-                        &tool_registry,
-                        &ctx,
-                        cancel_rx,
-                    );
-                    tokio::pin!(stream);
-                    let mut sync_calls = 0;
-                    let mut texts = Vec::new();
-                    while let Some(ev) = stream.next().await {
-                        match ev.expect("receive stream event") {
-                            CompletionEvent::SyncToolCall { .. } => sync_calls += 1,
-                            CompletionEvent::TextChunk(t) => texts.push(t),
-                            _ => {}
-                        }
-                    }
-                    (sync_calls, texts)
-                });
-
-                // Round 1: first sync tool call
-                let _req = ctrl.next_request().await;
-                ctrl.send_tool_call("tc-1", "echo_sync", serde_json::json!({"text": "first"}));
-                ctrl.finish();
-
-                // Round 2: second sync tool call
-                let _req2 = ctrl.next_request().await;
-                ctrl.send_tool_call("tc-2", "echo_sync", serde_json::json!({"text": "second"}));
-                ctrl.finish();
-
-                // Round 3: final text response
-                let _req3 = ctrl.next_request().await;
-                ctrl.send_text("all done");
-                ctrl.finish();
-
-                let (sync_calls, texts) = handle.await.expect("await task handle");
-                assert_eq!(sync_calls, 2);
-                assert_eq!(texts, vec!["all done"]);
-            })
-            .await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn broken_stream_discards_partial_turn_before_retry() {
         // End-to-end guard for the original bug: the model streams visible text,
         // then the stream breaks. The retry must rebuild the request from clean
@@ -4873,8 +4543,7 @@ mod tests {
                     }],
                 )
                 .await;
-                let (tool_names, tool_defs, tool_registry) = no_tools();
-                let ctx = tool_context();
+                let (tool_defs, tool_registry) = no_tools();
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let handle = tokio::task::spawn_local(async move {
@@ -4883,10 +4552,8 @@ mod tests {
                         "mock",
                         false,
                         &hm,
-                        &tool_names,
                         &tool_defs,
                         &tool_registry,
-                        &ctx,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -4976,8 +4643,6 @@ mod tests {
                 }
                 static ASYNC_TOOL: AsyncTool = AsyncTool;
 
-                let mut tool_names = HashSet::new();
-                tool_names.insert("do_async".to_owned());
                 let tool_defs = vec![ToolDefinition {
                     name: "do_async".into(),
                     description: "async".into(),
@@ -4985,7 +4650,6 @@ mod tests {
                 }];
                 let mut tool_registry: HashMap<String, &dyn Tool<StubSender>> = HashMap::new();
                 tool_registry.insert("do_async".into(), &ASYNC_TOOL);
-                let ctx = tool_context();
                 let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
 
                 let hm_task = hm.clone();
@@ -4995,10 +4659,8 @@ mod tests {
                         "mock",
                         false,
                         &hm_task,
-                        &tool_names,
                         &tool_defs,
                         &tool_registry,
-                        &ctx,
                         cancel_rx,
                     );
                     tokio::pin!(stream);
@@ -5039,84 +4701,6 @@ mod tests {
                     hm.turn_buffer.borrow().is_empty(),
                     "buffer must be flushed when the turn ends"
                 );
-            })
-            .await;
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn sync_tool_loop_back_includes_flushed_tool_call() {
-        // When a sync tool loops back within the same run_completion, the
-        // re-sent request must include the assistant tool call and the injected
-        // tool result — i.e. the buffer was flushed before the loop-back.
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async {
-                let (provider, mut ctrl) = mock_provider();
-                let convo_store = InMemoryConversationStore::new();
-                let hm = make_history(
-                    &convo_store,
-                    vec![Message::User {
-                        content: vec![UserContent::text("echo something")],
-                    }],
-                )
-                .await;
-
-                let mut tool_names = HashSet::new();
-                tool_names.insert("echo_sync".to_owned());
-                let tool_defs = vec![ToolDefinition {
-                    name: "echo_sync".into(),
-                    description: "echoes".into(),
-                    parameters: serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}}),
-                }];
-                let mut tool_registry: HashMap<String, &dyn Tool<StubSender>> = HashMap::new();
-                tool_registry.insert("echo_sync".into(), &ECHO_TOOL);
-                let ctx = tool_context();
-                let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-
-                let handle = tokio::task::spawn_local(async move {
-                    let stream = run_completion(
-                        &provider, "mock", false, &hm, &tool_names, &tool_defs, &tool_registry,
-                        &ctx, cancel_rx,
-                    );
-                    tokio::pin!(stream);
-                    let mut got_done = false;
-                    while let Some(ev) = stream.next().await {
-                        if let CompletionEvent::Action(CompletionAction::Done(_)) =
-                            ev.expect("receive stream event")
-                        {
-                            got_done = true;
-                        }
-                    }
-                    got_done
-                });
-
-                // Round 1: sync tool call.
-                let _req = ctrl.next_request().await;
-                ctrl.send_tool_call("tc-1", "echo_sync", serde_json::json!({"text": "hi"}));
-                ctrl.finish();
-
-                // Round 2 (loop-back): request must contain the assistant tool
-                // call and the injected tool result.
-                let req2 = ctrl.next_request().await;
-                let msgs: Vec<Message> = req2.chat_history.into_iter().collect();
-                let has_tool_call = msgs.iter().any(|m| matches!(
-                    m,
-                    Message::Assistant { content, .. }
-                        if matches!(content.first(), Some(AssistantContent::ToolCall(_)))
-                ));
-                let has_tool_result = msgs.iter().any(|m| matches!(
-                    m,
-                    Message::User { content }
-                        if matches!(content.first(), Some(UserContent::ToolResult(_)))
-                ));
-                assert!(has_tool_call, "loop-back must include the assistant tool call");
-                assert!(has_tool_result, "loop-back must include the injected tool result");
-
-                ctrl.send_text("all done");
-                ctrl.finish();
-
-                let got_done = handle.await.expect("await task handle");
-                assert!(got_done);
             })
             .await;
     }
@@ -5381,17 +4965,14 @@ mod tests {
         hm: &HistoryManager<InMemoryConversationStore, InMemoryStateStore>,
         cancel_rx: tokio::sync::oneshot::Receiver<()>,
     ) -> Vec<String> {
-        let (tool_names, tool_defs, tool_registry) = no_tools();
-        let ctx = tool_context();
+        let (tool_defs, tool_registry) = no_tools();
         let stream = run_completion(
             provider,
             "mock",
             false,
             hm,
-            &tool_names,
             &tool_defs,
             &tool_registry,
-            &ctx,
             cancel_rx,
         );
         tokio::pin!(stream);

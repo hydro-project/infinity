@@ -3,11 +3,11 @@
 
 use rap_protocol::ThreadId;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use futures_util::StreamExt;
-use infinity_provider_protocol::message::{ToolResultContent, UserContent};
+use infinity_provider_protocol::message::UserContent;
 use infinity_provider_protocol::{ToolDefinition, Usage};
 use tokio::sync::oneshot;
 
@@ -44,6 +44,23 @@ pub enum StepOutcome {
         /// unknown). Useful for compaction thresholds.
         context_window: usize,
     },
+}
+
+/// What a thread's unanswered tool call allows to happen while its result is
+/// on its way (see [`Thread::pending_call`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingCallKind {
+    /// Waiting, not working (the sleep tools): any input may be processed
+    /// and interrupts the call freely.
+    Passive,
+    /// In-flight work (a RAP tool): deferrable synthetic events are held back
+    /// so they do not settle the call as interrupted; user text interrupts
+    /// it deliberately.
+    Active,
+    /// Work whose result is produced locally and promptly and must reach
+    /// history (`spawn_thread`): every other input is held back until the
+    /// result arrives. See [`Tool::is_uninterruptible`].
+    Uninterruptible,
 }
 
 /// Whether this input is a plain user text message (as opposed to a tool
@@ -103,6 +120,14 @@ pub struct Thread<C: ConversationStore, S: StateStore, M: InputSender, H: HttpCl
     current_thinking: RefCell<Option<String>>,
     /// Whether a completion round is currently streaming.
     in_flight: Cell<bool>,
+    /// The id of the uninterruptible tool call this `Thread` dispatched and
+    /// is still waiting on, if any. The uninterruptible guarantee holds only
+    /// for a call whose dispatch is live in this process: a call found
+    /// pending when the thread is loaded may have lost its result with the
+    /// previous process (nothing replays inputs yet), so it is treated as an
+    /// ordinary active call — user text settles it — rather than holding
+    /// every input forever.
+    live_uninterruptible_call: RefCell<Option<String>>,
     /// Pending choices loaded from and kept in sync with this thread's state entry.
     pending_choices: RefCell<Vec<UserChoice>>,
 }
@@ -134,6 +159,7 @@ where
             config: RefCell::new(None),
             current_thinking: RefCell::new(None),
             in_flight: Cell::new(false),
+            live_uninterruptible_call: RefCell::new(None),
             pending_choices: RefCell::new(pending_choices),
         })
     }
@@ -214,15 +240,38 @@ where
     /// If the thread's configuration has not been resolved yet (no step has
     /// run), the call is conservatively treated as active.
     pub fn pending_active_tool_call(&self) -> Option<String> {
+        match self.pending_call() {
+            Some((id, PendingCallKind::Active | PendingCallKind::Uninterruptible)) => Some(id),
+            Some((_, PendingCallKind::Passive)) | None => None,
+        }
+    }
+
+    /// The unanswered tool call at the history tail, if any, classified by
+    /// what its tool allows to happen while the result is on its way (see
+    /// [`PendingCallKind`]). A call to a tool not in the thread's resolved
+    /// configuration — or any call before the configuration is resolved — is
+    /// conservatively [`Active`](PendingCallKind::Active); so is an
+    /// uninterruptible call this `Thread` did not dispatch itself (see
+    /// `live_uninterruptible_call`).
+    pub fn pending_call(&self) -> Option<(String, PendingCallKind)> {
         let (id, name) = self.pending_tool_call()?;
-        let passive = self.config.borrow().as_ref().is_some_and(|config| {
-            config
-                .tools
-                .iter()
-                .find(|t| t.name() == name)
-                .is_some_and(|t| t.is_passive())
-        });
-        if passive { None } else { Some(id) }
+        let kind = self
+            .config
+            .borrow()
+            .as_ref()
+            .and_then(|config| config.tools.iter().find(|t| t.name() == name))
+            .map_or(PendingCallKind::Active, |tool| {
+                if tool.is_uninterruptible()
+                    && self.live_uninterruptible_call.borrow().as_deref() == Some(id.as_str())
+                {
+                    PendingCallKind::Uninterruptible
+                } else if tool.is_passive() {
+                    PendingCallKind::Passive
+                } else {
+                    PendingCallKind::Active
+                }
+            });
+        Some((id, kind))
     }
 
     /// Whether the thread must stay resident: the result of an unanswered
@@ -257,60 +306,108 @@ where
             .map_err(|e| Box::new(e) as BoxError)
     }
 
-    /// Apply the deferral policy to a batch of inputs.
+    /// Apply the deferral policy to a batch of inputs, according to the
+    /// pending tool call (see [`PendingCallKind`]):
     ///
-    /// While the thread waits on a pending active tool call, deferrable
-    /// synthetic events are pushed into `defer` (unless the batch itself
-    /// settles the pending call — via its actual result or an interrupting
-    /// user message). When the thread can process deferred events, they are
-    /// drained and appended after the incoming batch. Returns the batch that
-    /// should be passed to [`step`](Self::step).
+    /// * **None or passive:** everything is processed, and previously
+    ///   deferred inputs are drained after the incoming batch.
+    /// * **Active:** deferrable synthetic events are pushed into `defer`,
+    ///   unless the batch itself settles the pending call — via its actual
+    ///   result or an interrupting user message — in which case everything
+    ///   (plus the drained deferred inputs) is processed.
+    /// * **Uninterruptible:** *every* input other than the call's own result
+    ///   is pushed into `defer` (a compaction report excepted: it changes the
+    ///   view and never interrupts anything). Once the result is in the
+    ///   batch it is processed first, then the rest of the batch and the
+    ///   drained deferred inputs — so user text typed while the call was in
+    ///   flight becomes the next turn rather than an interruption.
+    ///
+    /// A queue that cannot defer ([`NoDeferral`](super::NoDeferral)) lets the
+    /// inputs through and accepts the interruption: that is the step-mode
+    /// behaviour until events are journaled durably on the platform.
+    ///
+    /// Returns the batch that should be passed to [`step`](Self::step).
     pub async fn filter_deferrable<D: DeferQueue>(
         &self,
         inputs: Vec<(InputMessage, String)>,
         defer: &mut D,
     ) -> Result<Vec<(InputMessage, String)>, BoxError> {
-        // Deferral decisions depend on tool passivity, so resolve the
-        // thread's configuration if it hasn't been yet.
+        // Deferral decisions depend on the pending tool's kind, so resolve
+        // the thread's configuration if it hasn't been yet.
         self.resolved_config().await?;
-        let Some(pending_call_id) = self.pending_active_tool_call() else {
-            let mut batch = inputs;
-            batch.extend(defer.drain().await?);
-            return Ok(batch);
+        let (pending_call_id, kind) = match self.pending_call() {
+            Some((_, PendingCallKind::Passive)) | None => {
+                let mut batch = inputs;
+                batch.extend(defer.drain().await?);
+                return Ok(batch);
+            }
+            Some(pending) => pending,
+        };
+        let is_pending_result = |msg: &InputMessage| {
+            msg.synthetic.is_none()
+                && matches!(
+                    &msg.content,
+                    InputMessageContent::User(UserContent::ToolResult(r))
+                        if r.id == pending_call_id
+                )
         };
 
-        // Flushing is safe when the batch itself settles the pending call
-        // first: either it contains the call's actual tool result, or a user
-        // text input (which deliberately interrupts the pending call). Batch
-        // items are processed before drained deferred items, so ordering is
-        // preserved.
-        let settles_pending = inputs.iter().any(|(msg, _)| {
-            is_user_text_input(msg)
-                || (msg.synthetic.is_none()
-                    && matches!(
-                        &msg.content,
-                        InputMessageContent::User(UserContent::ToolResult(r))
-                            if r.id == pending_call_id
-                    ))
-        });
+        match kind {
+            PendingCallKind::Passive => unreachable!("bug: handled above"),
+            PendingCallKind::Active => {
+                // Flushing is safe when the batch itself settles the pending
+                // call first: either it contains the call's actual tool
+                // result, or a user text input (which deliberately interrupts
+                // the pending call). Batch items are processed before drained
+                // deferred items, so ordering is preserved.
+                let settles_pending = inputs
+                    .iter()
+                    .any(|(msg, _)| is_user_text_input(msg) || is_pending_result(msg));
+                if settles_pending {
+                    let mut batch = inputs;
+                    batch.extend(defer.drain().await?);
+                    return Ok(batch);
+                }
 
-        if settles_pending {
-            let mut batch = inputs;
-            batch.extend(defer.drain().await?);
-            return Ok(batch);
-        }
-
-        let mut batch = Vec::new();
-        for (msg, id) in inputs {
-            if is_deferrable_synthetic_event(&msg)
-                && !self.is_compaction_report(&msg).await?
-                && defer.push(msg.clone(), id.clone()).await?
-            {
-                continue;
+                let mut batch = Vec::new();
+                for (msg, id) in inputs {
+                    if is_deferrable_synthetic_event(&msg)
+                        && !self.is_compaction_report(&msg).await?
+                        && defer.push(msg.clone(), id.clone()).await?
+                    {
+                        continue;
+                    }
+                    batch.push((msg, id));
+                }
+                Ok(batch)
             }
-            batch.push((msg, id));
+            PendingCallKind::Uninterruptible => {
+                if inputs.iter().any(|(msg, _)| is_pending_result(msg)) {
+                    // The result settles the call; it goes first so that
+                    // nothing else in the batch is folded ahead of it (user
+                    // text before it would settle the call as interrupted and
+                    // make the result stale).
+                    let (result, rest): (Vec<_>, Vec<_>) = inputs
+                        .into_iter()
+                        .partition(|(msg, _)| is_pending_result(msg));
+                    let mut batch = result;
+                    batch.extend(rest);
+                    batch.extend(defer.drain().await?);
+                    return Ok(batch);
+                }
+
+                let mut batch = Vec::new();
+                for (msg, id) in inputs {
+                    if !self.is_compaction_report(&msg).await?
+                        && defer.push(msg.clone(), id.clone()).await?
+                    {
+                        continue;
+                    }
+                    batch.push((msg, id));
+                }
+                Ok(batch)
+            }
         }
-        Ok(batch)
     }
 
     /// Prepare a single input message into history, emitting the
@@ -513,8 +610,6 @@ where
         // ── Completion phase ──
         let model = self.inner.model.resolve(&thread_id).await?;
 
-        let tool_names: HashSet<String> =
-            config.tools.iter().map(|t| t.name().to_owned()).collect();
         let tool_defs: Vec<ToolDefinition> = config
             .tools
             .iter()
@@ -534,17 +629,6 @@ where
             .history
             .get_metadata()
             .and_then(|m| m.get("user_id").and_then(|v| v.as_str()).map(String::from));
-        let tool_context = ToolContext {
-            message_sender: self.inner.sender.clone(),
-            group_id: thread_id.clone(),
-            callback_url: self.inner.callback_url.clone(),
-            user_id,
-            thread_stack: self.history.get_thread_stack(),
-            // Stamped per-call during synchronous tool execution (see
-            // `run_completion`); meaningless at step scope.
-            safe_spawn_point: None,
-            system_prompt: self.history.system_prompt(),
-        };
 
         observer.on_event(&thread_id, &AgentEvent::CompletionStarted);
         self.in_flight.set(true);
@@ -557,10 +641,8 @@ where
                 &model.model_id,
                 model.supports_image_input,
                 &self.history,
-                &tool_names,
                 &tool_defs,
                 &tool_registry,
-                &tool_context,
                 cancel,
             ));
 
@@ -597,20 +679,49 @@ where
         // barrier, so the call is durable in history before its result can
         // possibly arrive. A failed dispatch enqueues an error tool result
         // so the agent recovers instead of waiting forever. ──
-        if let Some(action) = action
-            && let Err(e) = event_processor::execute_action_with_error_result(
+        if let Some(action) = action {
+            // Remember an uninterruptible dispatch for as long as this
+            // `Thread` lives (see `live_uninterruptible_call`).
+            *self.live_uninterruptible_call.borrow_mut() = match &action {
+                CompletionAction::ExecuteToolCall {
+                    tool_name,
+                    tool_call_id,
+                    ..
+                } if tool_registry
+                    .get(tool_name)
+                    .is_some_and(|t| t.is_uninterruptible()) =>
+                {
+                    Some(tool_call_id.as_str().to_owned())
+                }
+                _ => None,
+            };
+            let tool_context = ToolContext {
+                message_sender: self.inner.sender.clone(),
+                group_id: thread_id.clone(),
+                callback_url: self.inner.callback_url.clone(),
+                user_id,
+                thread_stack: self.history.get_thread_stack(),
+                // The call being dispatched is the (unanswered, committed)
+                // history tail, so the safe spawn point cuts right before
+                // it: `spawn_thread` spawns the child there and seeds the
+                // child's own store with a copy of the call.
+                safe_spawn_point: Some(self.history.safe_spawn_point()),
+                system_prompt: self.history.system_prompt(),
+            };
+            if let Err(e) = event_processor::execute_action_with_error_result(
                 action,
                 &tool_registry,
                 &tool_context,
             )
             .await
-        {
-            observer.on_event(
-                &thread_id,
-                &AgentEvent::Info {
-                    text: format!("Error: {}", e),
-                },
-            );
+            {
+                observer.on_event(
+                    &thread_id,
+                    &AgentEvent::Info {
+                        text: format!("Error: {}", e),
+                    },
+                );
+            }
         }
 
         Ok(StepOutcome::Completed {
@@ -650,35 +761,7 @@ where
                     .push_str(&text);
                 observer.on_event(thread_id, &AgentEvent::ThinkingChunk { text });
             }
-            CompletionEvent::SyncToolCall {
-                tool_name,
-                tool_args,
-                display_as,
-            } => {
-                *self.current_thinking.borrow_mut() = None;
-                observer.on_event(
-                    thread_id,
-                    &AgentEvent::ToolCall {
-                        name: tool_name,
-                        args: tool_args,
-                        display_as,
-                    },
-                );
-            }
-            CompletionEvent::SyncToolResult(res) => {
-                *self.current_thinking.borrow_mut() = None;
-                if let Some(ToolResultContent::Text(text)) = res.content.first() {
-                    observer.on_event(
-                        thread_id,
-                        &AgentEvent::ToolResult {
-                            segments: vec![rap_protocol::DisplaySegment::Text(text.text.clone())],
-                        },
-                    );
-                }
-            }
             CompletionEvent::Action(CompletionAction::Done(r)) => {
-                // There may be multiple `Done` if the agent synchronously
-                // loops back; the last one carries the round's final usage.
                 *self.current_thinking.borrow_mut() = None;
                 if let Some(u) = r.usage {
                     *usage = Some(u);

@@ -210,30 +210,27 @@ let mut thread = system
 The launched root and its subagents can now call the tool. When every thread in the system should receive the same tool, register it with `AgentSystemBuilder::tool` instead; both paths accept the same `Box<dyn Tool<ChannelSender>>`.
 
 ## Choosing the Execution Behavior
-Most tools should use the dispatched `execute` path shown above: they start the work, return from `execute`, and send the result through the input queue later. This means the current agent slice can end while network requests or subprocesses continue.
+Every tool uses the same dispatched path shown above: `execute` starts the work and returns, and the result is sent through the input queue — immediately, for a fast local operation, or later, when a network request or subprocess finishes. The current agent slice ends after dispatch either way, and the result starts the next one. There is deliberately no second, inline path for results: one durable route means every result is deduplicated, persisted, and overflow-protected the same way.
 
-Two trait methods can opt out of this default: `supports_sync()` with `execute_synchronous()` returns the result inline for fast local operations, and `is_passive()` marks a pending call as an idle wait rather than active work.
+Two trait flags refine how the runtime treats a *pending* call to your tool: `is_uninterruptible()` protects the call from being settled before its result lands, and `is_passive()` marks it as an idle wait rather than active work.
 
-### Returning an Inline Result
-A **synchronous tool** returns a `ToolResult` without using the input queue. The runtime records the result and lets the model continue in the same slice, which avoids scheduling another slice for a value that is already available in memory.
+### Protecting a Call Until Its Result Lands
+By default, user text that arrives while a tool call is pending interrupts the call: the runtime records an interruption, the model is told the call was interrupted, and the real result is discarded as stale when it arrives. That is the right behaviour for long-running external work the user wants to stop. It is the wrong behaviour for a tool that has *already done something* by the time it returns from `execute` — the built-in `spawn_thread` has created a child thread whether or not the user typed in the meantime, and the parent must learn its id.
+
+Return `true` from `is_uninterruptible()` for such tools. While a call to an uninterruptible tool is pending, every other input — user text, subscription events, child reports — is held back until the result arrives, and is then processed after it in the same round, so user text typed in the meantime becomes the next turn rather than an interruption:
 
 ```rust
 # use async_trait::async_trait;
 # use infinity_agent_core::system::local::ChannelSender;
 # use infinity_agent_core::tools::{Tool, ToolContext};
-# use infinity_provider_protocol::message::{Text, ToolResult, ToolResultContent};
-# use rap_protocol::{ProviderCallId, ToolCallId};
-# fn calculate(args: &serde_json::Value) -> String {
-#     args.to_string()
-# }
-# struct Calculate;
+# struct RegisterWebhook;
 # #[async_trait]
-# impl Tool<ChannelSender> for Calculate {
+# impl Tool<ChannelSender> for RegisterWebhook {
 #     fn name(&self) -> &str {
-#         "calculate"
+#         "register_webhook"
 #     }
 #     fn description(&self) -> &str {
-#         "Evaluate an expression."
+#         "Register a webhook and return its id."
 #     }
 #     fn parameters(&self) -> serde_json::Value {
 #         serde_json::json!({ "type": "object" })
@@ -245,31 +242,18 @@ A **synchronous tool** returns a `ToolResult` without using the input queue. The
 #         _call_id: Option<rap_protocol::ProviderCallId>,
 #         _context: &ToolContext<ChannelSender>,
 #     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-#         unreachable!("synchronous tools do not use the dispatched path")
+#         // Register, then send the new id back as a tool result.
+#         Ok(())
 #     }
-fn supports_sync(&self) -> bool {
+/// Once `execute` returns, the webhook exists: the model must learn its id,
+/// even if the user typed something in the meantime.
+fn is_uninterruptible(&self) -> bool {
     true
-}
-
-async fn execute_synchronous(
-    &self,
-    args: &serde_json::Value,
-    id: &ToolCallId<str>,
-    call_id: Option<&ProviderCallId<str>>,
-    _context: &ToolContext<ChannelSender>,
-) -> Option<ToolResult> {
-    Some(ToolResult {
-        id: id.as_str().to_owned(),
-        call_id: call_id.map(|call_id| call_id.as_str().to_owned()),
-        content: vec![ToolResultContent::Text(Text {
-            text: calculate(args),
-        })],
-    })
 }
 # }
 ```
 
-When `supports_sync()` returns `true`, `execute_synchronous()` must return `Some`, and the runtime will not call `execute` for that invocation. Keep the dispatched path for work that awaits an external system, because an inline tool keeps the current completion slice active.
+Reserve the flag for tools whose result is produced locally and promptly: the thread holds back all other input until it arrives, so a slow uninterruptible tool would make the agent unresponsive. Uninterruptible does not mean *undone on failure* — the runtime never rolls a call back — so make `execute` idempotent per tool-call id where you can, and send a descriptive error result rather than returning an error when the operation itself fails.
 
 ### Allowing Events During a Wait
 An unanswered non-passive call means that the agent is waiting for active work to finish. While such a call is pending, the runtime will defer subscription events and child reports so that unrelated input does not interrupt the operation.

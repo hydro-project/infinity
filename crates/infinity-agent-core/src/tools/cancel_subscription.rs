@@ -1,13 +1,12 @@
 use async_trait::async_trait;
-use infinity_provider_protocol::message::{Text, ToolResult, ToolResultContent};
 use tracing;
 
-use super::{Tool, ToolContext};
+use super::{Tool, ToolContext, send_tool_error, send_tool_result_text};
 use crate::traits::{InputSender, StateStore};
 use rap_client::http::HttpClient;
 use rap_client::notifier::RapNotifier;
 
-/// Built-in synchronous tool that cancels an active subscription.
+/// Built-in tool that cancels an active subscription.
 ///
 /// When invoked, it:
 /// 1. Checks that the subscription exists in the current thread's metadata
@@ -16,6 +15,10 @@ use rap_client::notifier::RapNotifier;
 ///
 /// Ownership is implicit: each thread tracks its own active subscriptions,
 /// so only the thread that created a subscription can see (and cancel) it.
+///
+/// The call is uninterruptible (see [`Tool::is_uninterruptible`]): a
+/// concurrent user message cannot settle it as interrupted, so the
+/// cancellation always reaches history as having happened.
 pub struct CancelSubscriptionTool<S: StateStore, H: HttpClient> {
     pub state_store: S,
     pub rap_notifier: Option<RapNotifier<H>>,
@@ -48,32 +51,17 @@ impl<M: InputSender + 'static, S: StateStore + 'static, H: HttpClient + 'static>
 
     async fn execute(
         &self,
-        _args: serde_json::Value,
-        _id: rap_protocol::ToolCallId,
-        _call_id: Option<rap_protocol::ProviderCallId>,
-        _context: &ToolContext<M>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Synchronous-only tool; execute is a no-op.
-        Ok(())
-    }
-
-    fn supports_sync(&self) -> bool {
-        true
-    }
-
-    async fn execute_synchronous(
-        &self,
-        args: &serde_json::Value,
-        id: &rap_protocol::ToolCallId<str>,
-        call_id: Option<&rap_protocol::ProviderCallId<str>>,
+        args: serde_json::Value,
+        id: rap_protocol::ToolCallId,
+        call_id: Option<rap_protocol::ProviderCallId>,
         context: &ToolContext<M>,
-    ) -> Option<ToolResult> {
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let Some(tool_call_id) = args
             .get("tool_call_id")
             .and_then(|v| v.as_str())
             .map(rap_protocol::ToolCallId::from_ref)
         else {
-            return Some(error_result(id, call_id, "Error: tool_call_id is required"));
+            return send_tool_error(context, &id, call_id, "tool_call_id is required").await;
         };
 
         // Check that the subscription exists in this thread's active subscriptions.
@@ -83,22 +71,21 @@ impl<M: InputSender + 'static, S: StateStore + 'static, H: HttpClient + 'static>
             .get_active_subscriptions(&context.group_id)
             .await
         else {
-            return Some(error_result(
-                id,
-                call_id,
-                "Error: failed to read thread subscriptions",
-            ));
+            return send_tool_error(context, &id, call_id, "failed to read thread subscriptions")
+                .await;
         };
 
         if !active.iter().any(|s| s == tool_call_id) {
-            return Some(error_result(
-                id,
+            return send_tool_error(
+                context,
+                &id,
                 call_id,
-                &format!(
-                    "Error: no active subscription found for tool call ID '{}'",
+                format!(
+                    "no active subscription found for tool call ID '{}'",
                     tool_call_id
                 ),
-            ));
+            )
+            .await;
         }
 
         // Send cancellation notification to tool servers
@@ -127,26 +114,16 @@ impl<M: InputSender + 'static, S: StateStore + 'static, H: HttpClient + 'static>
             context.group_id
         );
 
-        Some(ToolResult {
-            id: id.as_str().to_owned(),
-            call_id: call_id.map(|c| c.as_str().to_owned()),
-            content: vec![ToolResultContent::Text(Text {
-                text: format!("Subscription '{}' cancelled successfully.", tool_call_id),
-            })],
-        })
+        send_tool_result_text(
+            context,
+            &id,
+            call_id,
+            format!("Subscription '{}' cancelled successfully.", tool_call_id),
+        )
+        .await
     }
-}
 
-fn error_result(
-    id: &rap_protocol::ToolCallId<str>,
-    call_id: Option<&rap_protocol::ProviderCallId<str>>,
-    text: &str,
-) -> ToolResult {
-    ToolResult {
-        id: id.as_str().to_owned(),
-        call_id: call_id.map(|c| c.as_str().to_owned()),
-        content: vec![ToolResultContent::Text(Text {
-            text: text.to_owned(),
-        })],
+    fn is_uninterruptible(&self) -> bool {
+        true
     }
 }

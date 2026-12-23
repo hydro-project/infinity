@@ -48,22 +48,22 @@ The three phases map directly onto the core API:
 
 The model's decision to call a tool is what ends the slice. This is the yield point, and it is the reason the runtime never needs to hold a connection open: the tool result will re-enter through the front door as a fresh `InputMessage`, whether it takes 100 milliseconds or three days.
 
-## Synchronous tools loop back
+## Uninterruptible tools
 
-Not every tool should yield. For example, `spawn_thread` completes in microseconds against the conversation store, so yielding for it would waste a full store round trip. It would also risk a race: a concurrent event could arrive between the dispatch and the result, which would make the call appear cancelled even though it ran.
+Every tool yields the same way, including the ones that complete in microseconds against the conversation store, such as `spawn_thread`. Its result is just a tool result: it is sent through the input queue, deduplicated by the call id, persisted once the model has seen it, and overflow-protected like anything else the model did not produce. Keeping a single route for results is what lets the runtime make durability promises about them.
 
-Tools can therefore opt into synchronous execution by implementing `Tool::execute_synchronous`. When the completion stream encounters a call to such a tool, the runtime will execute it inline, inject the result directly into history, and **loop back** into another completion within the same slice instead of yielding:
+What such tools need is not a faster path but a guarantee: the call must not be *settled as interrupted* before its result lands. A user message that arrives while an ordinary tool call is pending interrupts it — the model is told the call was interrupted, and the real result is discarded as stale — and for a call that has already created a child thread, that would leave the parent unaware of a child that is now running. Tools opt out by returning `true` from `Tool::is_uninterruptible`. While a call to an uninterruptible tool is pending, the runtime holds back every other input (user text, subscription events, child reports) until the result arrives, then processes the result first and the held-back input after it. User text typed in the meantime becomes the next turn instead of an interruption:
 
 ```mermaid
 flowchart TD
     S[Stream completion] --> TC{Tool call?}
     TC -->|none| DONE[Flush turn, end slice]
-    TC -->|unknown tool| ERR[Inject error result] --> S
-    TC -->|synchronous tool| SYNC[Execute inline,\ninject result] --> S
-    TC -->|async RAP tool| DISPATCH[Flush turn,\nPOST invocation] --> YIELD[Yield]
+    TC -->|any tool| DISPATCH[Flush turn,\ndispatch] --> YIELD[Yield]
+    YIELD --> R[Result arrives\non the input queue] --> S
+    YIELD -.->|other input while an\nuninterruptible call is pending| HOLD[Held back\nuntil the result]
 ```
 
-Unknown tool names take the same loop-back path with an injected error result, so a hallucinated tool call will cost one extra completion rather than a stuck conversation.
+Unknown tool names are dispatched too: `execute_action` answers them with an error result through the same queue, so a hallucinated tool call costs one extra completion rather than a stuck conversation.
 
 ## Turns and durability
 

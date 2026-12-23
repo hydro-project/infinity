@@ -22,13 +22,25 @@ pub(crate) async fn send_tool_error<M: InputSender>(
 where
     M::Error: 'static,
 {
+    send_tool_result_text(context, id, call_id, format!("Error: {}", error.into())).await
+}
+
+/// Enqueue `text` as the result of a tool call, keyed for dedup by the call
+/// id: a redelivered or re-executed call yields the same result exactly once.
+pub(crate) async fn send_tool_result_text<M: InputSender>(
+    context: &ToolContext<M>,
+    id: &rap_protocol::ToolCallId<str>,
+    call_id: Option<rap_protocol::ProviderCallId>,
+    text: String,
+) -> Result<(), ToolError>
+where
+    M::Error: 'static,
+{
     let message = InputMessage {
         content: InputMessageContent::User(UserContent::ToolResult(ToolResult {
             id: id.as_str().to_owned(),
             call_id: call_id.map(|c| c.into_inner()),
-            content: vec![ToolResultContent::Text(Text {
-                text: format!("Error: {}", error.into()),
-            })],
+            content: vec![ToolResultContent::Text(Text { text })],
         })),
         group_id: context.group_id.clone(),
         metadata: None,
@@ -53,14 +65,14 @@ pub struct ToolContext<M: InputSender> {
     pub user_id: Option<String>,
     /// Full thread stack: [root, ..ancestors, current_thread].
     pub thread_stack: Vec<rap_protocol::ThreadId>,
-    /// The current thread's safe spawn point at the moment of a synchronous
-    /// tool execution: the absolute store order cutting right *before* the
-    /// tool call being executed (see
+    /// The current thread's safe spawn point at the moment the tool call is
+    /// dispatched: the absolute store order cutting right *before* the call
+    /// being executed (see
     /// [`HistoryManager::safe_spawn_point`](crate::event_processor::HistoryManager::safe_spawn_point)).
     /// `spawn_thread` uses it to exclude its own call from the child's
     /// inherited history (the child gets a duplicated copy in its own store
-    /// instead, so the call survives parent-side compaction). Only set
-    /// during synchronous tool execution; `None` elsewhere.
+    /// instead, so the call survives parent-side compaction). Set for every
+    /// dispatch by the step pipeline; `None` in contexts built elsewhere.
     pub safe_spawn_point: Option<usize>,
     /// The calling thread's frozen system prompt. `spawn_thread` seeds it
     /// into fresh-context children, whose views exclude the parent's record
@@ -73,6 +85,11 @@ pub trait Tool<M: InputSender>: Send + Sync {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
     fn parameters(&self) -> serde_json::Value;
+    /// Dispatch a call. The result is not returned: it is delivered later as
+    /// a tool-result [`InputMessage`] on the input queue (see
+    /// [`ToolContext::message_sender`]), which is also how tools that
+    /// complete immediately report back — there is a single durable path for
+    /// every tool result.
     async fn execute(
         &self,
         args: serde_json::Value,
@@ -81,7 +98,25 @@ pub trait Tool<M: InputSender>: Send + Sync {
         context: &ToolContext<M>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-    fn supports_sync(&self) -> bool {
+    /// Whether a pending call to this tool must not be interrupted: while
+    /// the thread's last history entry is an unanswered call to an
+    /// uninterruptible tool, *every* other input — user text, events, child
+    /// reports — is held back until the call's result arrives, and is then
+    /// processed after it. Use this for tools whose result is produced
+    /// locally and promptly, where an interruption would misrepresent what
+    /// happened: `spawn_thread` spawned a child whether or not the user typed
+    /// in the meantime, and the parent must learn its id.
+    ///
+    /// The guarantee holds while the dispatch is live in the current
+    /// process. A call found pending when a thread is (re)loaded is treated
+    /// as an ordinary active call, since its result may have been lost with
+    /// the previous process and nothing replays inputs yet; a durable input
+    /// journal will extend the guarantee across restarts.
+    ///
+    /// Uninterruptible does not mean cancelled-safe: the runtime makes no
+    /// attempt to undo the call. Implementations should be idempotent per
+    /// tool call id where possible.
+    fn is_uninterruptible(&self) -> bool {
         false
     }
 
@@ -96,22 +131,6 @@ pub trait Tool<M: InputSender>: Send + Sync {
 
     /// Optional Rhai script for pretty-printing this tool call.
     fn display_script(&self) -> Option<&str> {
-        None
-    }
-
-    /// Execute the tool synchronously, returning results that should be
-    /// injected into the conversation history immediately. When this returns
-    /// `Some`, `execute` will not be called — the returned messages are
-    /// processed inline and the completion loop continues. This avoids race
-    /// conditions where a concurrent event can make the tool call appear
-    /// cancelled even though it already launched.
-    async fn execute_synchronous(
-        &self,
-        _args: &serde_json::Value,
-        _id: &rap_protocol::ToolCallId<str>,
-        _call_id: Option<&rap_protocol::ProviderCallId<str>>,
-        _context: &ToolContext<M>,
-    ) -> Option<ToolResult> {
         None
     }
 }

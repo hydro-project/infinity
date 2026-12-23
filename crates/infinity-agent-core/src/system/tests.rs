@@ -184,6 +184,234 @@ async fn driver_stays_alive_waiting_for_tool_result() {
         .await;
 }
 
+// ── Uninterruptible tool calls ──
+
+/// User text arriving while an uninterruptible call is pending does not
+/// settle the call as interrupted: it waits for the result and becomes the
+/// next turn after it, in the same round.
+#[tokio::test(flavor = "current_thread")]
+async fn user_text_waits_for_uninterruptible_call_result() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (mut running, mut rx, mut ctrl, conv) =
+                start_system(vec![Box::new(UninterruptibleTool)], None);
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "use tool")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_tool_call("tc-u", "uninterruptible_tool", serde_json::json!({}));
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+
+            // User text while the call is pending: held back, no round runs.
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "by the way")
+                .await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                ctrl.try_next_request().is_none(),
+                "user text must not interrupt an uninterruptible call"
+            );
+            assert!(!running.is_idle());
+
+            // The result arrives: one round sees the result, then the text.
+            running
+                .send(tool_result_input("t1", "tc-u", "tool done").0, "res-u")
+                .await;
+            let req2 = ctrl.next_request().await;
+            let tail: Vec<_> = req2
+                .chat_history
+                .iter()
+                .rev()
+                .take(2)
+                .map(|m| format!("{m:?}"))
+                .collect();
+            assert!(
+                tail[0].contains("by the way") && tail[1].contains("tool done"),
+                "expected [result, user text] at the tail, got {tail:?}"
+            );
+            assert!(
+                !tail[0].contains("<interrupt>"),
+                "the text is a new turn, not an interruption: {tail:?}"
+            );
+            ctrl.send_text("ok");
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+            wait_idle(&mut running).await;
+
+            let stored = conv
+                .thread_messages(ThreadId::from_ref("t1"))
+                .unwrap_or_default();
+            assert!(
+                !stored
+                    .iter()
+                    .any(|(m, _)| matches!(m, crate::message::InfinityMessage::Interrupt)),
+                "no interrupt may be recorded: {stored:?}"
+            );
+        })
+        .await;
+}
+
+/// User text that arrives *in the same batch* as the uninterruptible call's
+/// result, but ahead of it, is still processed after the result.
+#[tokio::test(flavor = "current_thread")]
+async fn uninterruptible_call_result_is_folded_before_user_text_in_batch() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (mut running, mut rx, mut ctrl, _conv) =
+                start_system(vec![Box::new(UninterruptibleTool)], None);
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "use tool")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_tool_call("tc-u", "uninterruptible_tool", serde_json::json!({}));
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+
+            // Both land in the driver's next batch, text first.
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "quick question")
+                .await;
+            running
+                .send(tool_result_input("t1", "tc-u", "tool done").0, "res-u")
+                .await;
+            let req2 = ctrl.next_request().await;
+            let texts = tool_result_texts(&req2);
+            assert!(
+                texts.iter().any(|t| t == "tool done"),
+                "the result must answer the call, not be dropped as stale: {texts:?}"
+            );
+            assert_eq!(
+                req2.chat_history.last(),
+                Some(&infinity_provider_protocol::message::Message::User {
+                    content: vec![UserContent::text("quick question")]
+                })
+            );
+            ctrl.send_text("ok");
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+            wait_idle(&mut running).await;
+        })
+        .await;
+}
+
+/// The uninterruptible guarantee holds only while the dispatch is live: a
+/// thread reloaded (here, by a new system over the same store) with an
+/// unanswered uninterruptible call treats it as an ordinary active call, so
+/// user text settles it and the thread is not wedged waiting for a result
+/// that was lost with the previous process.
+#[tokio::test(flavor = "current_thread")]
+async fn uninterruptible_call_found_pending_at_load_is_interruptible() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (running, mut rx, mut ctrl, conv) =
+                start_system(vec![Box::new(UninterruptibleTool)], None);
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "use tool")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_tool_call("tc-u", "uninterruptible_tool", serde_json::json!({}));
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+            // "Crash" with the call pending: its result never arrives.
+            running.shutdown().await;
+
+            let (mut running, mut rx, mut ctrl) =
+                start_system_on(conv, vec![Box::new(UninterruptibleTool)], None, true);
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "hello again")
+                .await;
+            let req = ctrl.next_request().await;
+            assert!(
+                tool_result_texts(&req)
+                    .iter()
+                    .any(|t| t == crate::message::TOOL_CALL_INTERRUPTED_TEXT),
+                "the stale call must be settled as interrupted, not waited on: {:?}",
+                req.chat_history
+            );
+            ctrl.send_text("ok");
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+            wait_idle(&mut running).await;
+        })
+        .await;
+}
+
+/// `spawn_thread` is dispatched like any other tool: the parent learns the
+/// child's id through a tool result on the input queue (before the child
+/// runs), and a user message sent in the meantime cannot make the spawn look
+/// interrupted.
+#[tokio::test(flavor = "current_thread")]
+async fn spawn_thread_result_arrives_through_the_queue_and_is_uninterruptible() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (mut running, mut rx, mut ctrl, conv) = start_system(vec![], None);
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "spawn")
+                .await;
+            let _req = ctrl.next_request().await;
+            ctrl.send_tool_call(
+                "tc-spawn",
+                "spawn_thread",
+                serde_json::json!({"instructions": "work", "child_of": ["t1"]}),
+            );
+            ctrl.finish();
+            // Text sent right behind the spawn: it must wait for the result.
+            running
+                .send_user_text(ThreadId::from_ref("t1"), "also this")
+                .await;
+
+            // The parent's follow-up carries the spawn result and then the
+            // text, in that order; the child's first round follows.
+            let followup = ctrl.next_request().await;
+            assert!(
+                tool_result_texts(&followup)
+                    .iter()
+                    .any(|t| t.contains("successfully spawned"))
+            );
+            assert_eq!(
+                followup.chat_history.last(),
+                Some(&infinity_provider_protocol::message::Message::User {
+                    content: vec![UserContent::text("also this")]
+                })
+            );
+            ctrl.send_text("noted");
+            ctrl.finish();
+            let child_req = ctrl.next_request().await;
+            assert!(
+                tool_result_texts(&child_req)
+                    .iter()
+                    .any(|t| t.contains("You are now INSIDE"))
+            );
+            ctrl.send_text("child done");
+            ctrl.finish();
+            collect_until_finished(&mut rx).await;
+            collect_until_finished(&mut rx).await;
+            wait_idle(&mut running).await;
+
+            let stored = conv
+                .thread_messages(ThreadId::from_ref("t1"))
+                .unwrap_or_default();
+            assert!(
+                stored.windows(2).any(|w| matches!(
+                    w,
+                    [
+                        (crate::message::InfinityMessage::ToolCall { call, .. }, _),
+                        (crate::message::InfinityMessage::ToolResult { result, .. }, _)
+                    ] if call.function.name == "spawn_thread" && result.id == call.id
+                )),
+                "the spawn call must be answered in the parent's history: {stored:?}"
+            );
+        })
+        .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn user_text_interrupts_active_completion() {
     let local = tokio::task::LocalSet::new();
